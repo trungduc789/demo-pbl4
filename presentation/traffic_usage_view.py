@@ -4,27 +4,28 @@ Bao gồm 4 cột phân tích:
 1. Apps: Danh sách ứng dụng tiêu thụ mạng với icon và thanh dung lượng
 2. Hosts: Danh sách máy chủ/IP từ xa kết nối
 3. Traffic Type: Phân bổ theo giao thức (HTTPS, HTTP, DNS, TCP, UDP...)
-4. Countries: Phân bổ lưu lượng theo quốc gia / mạng nội bộ
+4. Networks: Phạm vi mạng của địa chỉ đích (LAN / Internet / Loopback / Link-local)
+Cột Apps hiển thị dung lượng đo thật theo tiến trình; 3 cột còn lại hiển thị SỐ KẾT NỐI đang mở
+(hệ thống không đo byte theo từng địa chỉ đích nên không quy đổi ra dung lượng).
 Hỗ trợ lọc theo chiều lưu lượng (Both, Incoming only, Outgoing only) và sắp xếp linh hoạt.
 """
 
 from typing import Dict, List, Optional
-from PyQt6 import QtWidgets, QtCore, QtGui
+from PyQt6 import QtCore, QtGui
 from PyQt6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QFrame,
-    QScrollArea, QProgressBar, QSizePolicy
+    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QFrame, QScrollArea,
 )
 from application.traffic_analytics import (
     format_bytes as format_bytes_human,
     aggregate_connections_usage,
 )
-from utils.safe_print import safe_print as print
 
 
 class UsageItemWidget(QFrame):
     """Một dòng hiển thị mục trong cột Usage của GlassWire."""
     def __init__(self, icon: Optional[QtGui.QIcon], title: str, subtitle: str,
-                 byte_val: float, max_byte: float, flag_icon: Optional[QtGui.QIcon] = None):
+                 byte_val: float, max_byte: float, flag_icon: Optional[QtGui.QIcon] = None,
+                 value_text: Optional[str] = None):
         super().__init__()
         self.setFixedHeight(36)
         self.setStyleSheet("""
@@ -55,7 +56,7 @@ class UsageItemWidget(QFrame):
         layout.addWidget(self.lbl_title, stretch=1)
 
         # Dung lượng byte
-        val_str = format_bytes_human(byte_val)
+        val_str = value_text if value_text is not None else format_bytes_human(byte_val)
         self.lbl_val = QLabel(val_str)
         self.lbl_val.setStyleSheet("font-size: 12px; font-weight: bold; color: #334155;")
         self.lbl_val.setAlignment(QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter)
@@ -110,8 +111,12 @@ class UsageColumnCard(QFrame):
         """Xóa toàn bộ các item cũ để vẽ lại."""
         while self.list_layout.count() > 1:
             child = self.list_layout.takeAt(0)
-            if child.widget():
-                child.widget().deleteLater()
+            w = child.widget()
+            if w:
+                # Ẩn ngay để item cũ không chồng lên item mới trong lúc chờ deleteLater
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
 
     def add_item(self, widget: QWidget):
         """Thêm item vào danh sách trước stretch."""
@@ -133,11 +138,11 @@ class GlassWireUsageView(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
-        # 4 Cột hiển thị: Apps | Hosts | Traffic Type | Countries
+        # 4 Cột hiển thị: Apps (dung lượng) | Hosts | Traffic Type | Networks (số kết nối đang mở)
         self.col_apps = UsageColumnCard("Apps")
-        self.col_hosts = UsageColumnCard("Hosts")
-        self.col_traffic_type = UsageColumnCard("Traffic Type")
-        self.col_countries = UsageColumnCard("Countries")
+        self.col_hosts = UsageColumnCard("Hosts  ·  kết nối")
+        self.col_traffic_type = UsageColumnCard("Traffic Type  ·  kết nối")
+        self.col_countries = UsageColumnCard("Networks  ·  kết nối")
 
         layout.addWidget(self.col_apps, stretch=1)
         layout.addWidget(self.col_hosts, stretch=1)
@@ -198,7 +203,7 @@ class GlassWireUsageView(QWidget):
         self.col_traffic_type.clear_items()
         self.col_countries.clear_items()
 
-        host_counts, proto_counts, region_counts, total_conns = aggregate_connections_usage(active_conns)
+        host_counts, proto_counts, region_counts, _ = aggregate_connections_usage(active_conns)
 
         def _sort_items(items_list):
             if self.sort_order == "high_to_low":
@@ -209,38 +214,15 @@ class GlassWireUsageView(QWidget):
                 items_list.sort(key=lambda x: x[0].lower())
             return items_list
 
-        # Render cột Hosts
-        if host_counts:
-            sorted_hosts = _sort_items([
-                (h_name, total_window_bytes * (cnt / total_conns))
-                for h_name, cnt in host_counts.items()
-            ])[:20]
-            max_host_val = max([x[1] for x in sorted_hosts], default=1.0)
-            for host_str, b_val in sorted_hosts:
-                self.col_hosts.add_item(UsageItemWidget(None, host_str, "", b_val, max_host_val))
-        else:
-            self.col_hosts.add_item(UsageItemWidget(None, "Chưa có kết nối ngoài", "", 0.0, 1.0))
+        def _render_counts(column: UsageColumnCard, counts: Dict[str, int], empty_text: str, limit: int = 20):
+            if not counts:
+                column.add_item(UsageItemWidget(None, empty_text, "", 0.0, 1.0, value_text=""))
+                return
+            rows = _sort_items(list(counts.items()))[:limit]
+            max_cnt = max((c for _, c in rows), default=1)
+            for name, cnt in rows:
+                column.add_item(UsageItemWidget(None, name, "", float(cnt), float(max_cnt), value_text=f"{cnt} kết nối"))
 
-        # Render cột Traffic Type
-        if proto_counts:
-            sorted_proto = _sort_items([
-                (p_name, total_window_bytes * (cnt / total_conns))
-                for p_name, cnt in proto_counts.items()
-            ])
-            max_p_val = max([x[1] for x in sorted_proto], default=1.0)
-            for p_name, b_val in sorted_proto:
-                self.col_traffic_type.add_item(UsageItemWidget(None, p_name, "", b_val, max_p_val))
-        else:
-            self.col_traffic_type.add_item(UsageItemWidget(None, "Chưa ghi nhận giao thức", "", 0.0, 1.0))
-
-        # Render cột Khu vực mạng (Countries / Scope)
-        if region_counts:
-            sorted_regions = _sort_items([
-                (c_name, total_window_bytes * (cnt / total_conns))
-                for c_name, cnt in region_counts.items()
-            ])
-            max_c_val = max([x[1] for x in sorted_regions], default=1.0)
-            for c_name, b_val in sorted_regions:
-                self.col_countries.add_item(UsageItemWidget(None, c_name, "", b_val, max_c_val))
-        else:
-            self.col_countries.add_item(UsageItemWidget(None, "Chưa ghi nhận vùng mạng", "", 0.0, 1.0))
+        _render_counts(self.col_hosts, host_counts, "Chưa có kết nối ngoài")
+        _render_counts(self.col_traffic_type, proto_counts, "Chưa ghi nhận giao thức")
+        _render_counts(self.col_countries, region_counts, "Chưa ghi nhận vùng mạng")

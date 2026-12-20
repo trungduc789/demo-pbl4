@@ -18,6 +18,8 @@ from config.settings import (
     CLIENT_RECONNECT_DELAY,
     NETWORK_PSK,
     AUTH_TIMEOUT,
+    RECV_POLL_TIMEOUT,
+    SERVER_CLIENT_TIMEOUT,
 )
 from models.network_protocol import (
     MessageType,
@@ -49,12 +51,15 @@ class NetworkClient:
         heartbeat_interval: float = CLIENT_HEARTBEAT_INTERVAL,
         reconnect_delay: float = CLIENT_RECONNECT_DELAY,
         psk: str = NETWORK_PSK,
+        server_silence_timeout: float = SERVER_CLIENT_TIMEOUT,
     ):
         self.server_host = server_host
         self.server_port = server_port
         self.reg_data = reg_data
         self.heartbeat_interval = heartbeat_interval
         self.reconnect_delay = reconnect_delay
+        # Quá thời gian này mà không nhận được bất kỳ gói nào từ Server -> coi như Server treo / đứt cáp
+        self.server_silence_timeout = server_silence_timeout
         self.psk_bytes = psk.encode("utf-8")
 
         self._sock: Optional[socket.socket] = None
@@ -71,6 +76,10 @@ class NetworkClient:
         self.last_telemetry_ack_ts: float = 0.0
         self.telemetry_ack_count: int = 0
         self.on_telemetry_ack: Optional[Callable[[float], None]] = None
+
+        # Thời điểm nhận gói gần nhất từ Server (đồng hồ monotonic) và RTT đo qua HEARTBEAT -> HEARTBEAT_ACK
+        self._last_rx_monotonic: float = 0.0
+        self.last_rtt_ms: Optional[float] = None
 
         self.on_command_received: Optional[
             Callable[[CommandPacket], Optional[CommandResultPacket]]
@@ -162,9 +171,20 @@ class NetworkClient:
                 with self._sock_lock:
                     self._sock = s
 
+                # IP thật của card mạng dùng để đi tới Server (tránh báo nhầm IP APIPA 169.254.x / card ảo)
+                if self.reg_data:
+                    try:
+                        self.reg_data.ip_address = s.getsockname()[0]
+                    except OSError:
+                        pass
+
                 if not self._perform_handshake(s):
                     raise OSError("Bắt tay xác thực PSK/HMAC thất bại")
 
+                # Sau bắt tay: poll socket ngắn hơn để kiểm tra kịp thời việc Server im lặng quá lâu
+                s.settimeout(RECV_POLL_TIMEOUT)
+                self._last_rx_monotonic = time.monotonic()
+                self.last_rtt_ms = None
                 self._is_connected.set()
                 print(f"[NetClient] Kết nối thành công tới Server {self.server_host}:{self.server_port}!")
                 if self.on_connected:
@@ -188,12 +208,19 @@ class NetworkClient:
                             timeout_is_fatal=False,
                         )
                     except RecvTimeoutError:
+                        if self._server_is_silent():
+                            break
                         continue
 
                     if msg is None:
                         break
 
                     self._rx_seq += 1
+                    self._last_rx_monotonic = time.monotonic()
+
+                    if msg.msg_type == MessageType.HEARTBEAT_ACK.value:
+                        self._record_rtt(msg.payload.get("echo_ts"))
+                        continue
 
                     if msg.msg_type == MessageType.COMMAND.value:
                         cmd = CommandPacket.from_dict(msg.payload)
@@ -239,10 +266,31 @@ class NetworkClient:
             if self._is_running.is_set():
                 time.sleep(self.reconnect_delay)
 
+    def _server_is_silent(self) -> bool:
+        """True nếu Server không gửi gì trong `server_silence_timeout` giây (treo, đứt cáp, mất điện)."""
+        silent_for = time.monotonic() - self._last_rx_monotonic
+        if silent_for > self.server_silence_timeout:
+            print(
+                f"[NetClient Watchdog] Server không phản hồi {silent_for:.1f}s "
+                f"(> {self.server_silence_timeout:.0f}s). Đóng kết nối để kết nối lại."
+            )
+            return True
+        return False
+
+    def _record_rtt(self, echo_ts) -> None:
+        """RTT = thời điểm nhận ACK - thời điểm gửi HEARTBEAT (cùng đồng hồ máy con nên không lệch giờ)."""
+        try:
+            rtt_ms = (time.time() - float(echo_ts)) * 1000.0
+        except (TypeError, ValueError):
+            return
+        if 0.0 <= rtt_ms < 60_000:
+            self.last_rtt_ms = round(rtt_ms, 1)
+
     def _cleanup_current_socket(self):
         """Dọn dẹp socket hiện tại khi bị mất kết nối."""
         was_connected = self._is_connected.is_set()
         self._is_connected.clear()
+        self.last_rtt_ms = None
         with self._sock_lock:
             self._session_key = None
             if self._sock:
@@ -277,9 +325,12 @@ class NetworkClient:
             return ok
 
     def _heartbeat_loop(self):
-        """Gửi gói tin giữ kết nối Heartbeat theo chu kỳ."""
+        """Gửi gói tin giữ kết nối Heartbeat theo chu kỳ (gói đầu tiên gửi ngay để có RTT sớm)."""
+        first = True
         while self._is_running.is_set() and self._is_connected.is_set():
-            time.sleep(self.heartbeat_interval)
+            if not first:
+                time.sleep(self.heartbeat_interval)
+            first = False
             if not self._is_connected.is_set():
                 break
 

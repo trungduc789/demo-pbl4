@@ -6,6 +6,7 @@ Toán học Đồ thị Sóng GlassWire, Chống Rung Thang Đo & Tổng Hợp K
 - Tổng hợp lưu lượng theo khung thời gian trượt (compute_window_traffic) & tìm kiếm mẫu nhị phân O(log N) (find_nearest_sample).
 """
 
+from collections import deque
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 import numpy as np
 
@@ -174,18 +175,17 @@ def generate_glasswire_wave(
         h = np.where(h == 0, 1e-6, h)
         delta = np.diff(uy_smooth) / h
 
+        # Đạo hàm PCHIP (trung bình điều hoà, = 0 tại cực trị) — tính vector hoá thay cho vòng lặp Python
         d = np.zeros(n_pts)
         d[0] = delta[0]
         d[-1] = delta[-1]
-        for i in range(1, n_pts - 1):
-            if delta[i - 1] * delta[i] > 0:
-                d[i] = 2.0 / (1.0 / delta[i - 1] + 1.0 / delta[i])
-            else:
-                d[i] = 0.0
-
-        for i in range(n_pts):
-            if uy_smooth[i] <= 0.05:
-                d[i] = 0.0
+        if n_pts > 2:
+            left, right = delta[:-1], delta[1:]
+            same_sign = (left * right) > 0
+            safe_l = np.where(same_sign, left, 1.0)
+            safe_r = np.where(same_sign, right, 1.0)
+            d[1:-1] = np.where(same_sign, 2.0 / (1.0 / safe_l + 1.0 / safe_r), 0.0)
+        d[uy_smooth <= 0.05] = 0.0
 
         idx = np.searchsorted(ux, x_dense) - 1
         idx = np.clip(idx, 0, n_pts - 2)
@@ -224,12 +224,17 @@ def compute_window_traffic(
     fallback_down: float = 0.0,
     fallback_up: float = 0.0,
     fallback_apps: Optional[Dict[str, Dict[str, float]]] = None,
+    scope: str = "all",
 ) -> Tuple[float, float, Dict[str, Dict[str, float]]]:
     """
     Tính tổng lưu lượng download, upload toàn hệ thống và theo từng tiến trình
     trong khung thời gian [anchor_ts - win_duration, anchor_ts].
+    scope = "all" | "wan" | "lan": chỉ tính phần lưu lượng WAN / LAN đã tách theo kết nối của từng tiến trình
+    (mỗi mẫu lưu "lan_down_b", "lan_up_b" và tỉ lệ LAN của từng tiến trình).
     """
     if not window_sample_history:
+        if scope != "all":
+            return 0.0, 0.0, {}
         return fallback_down, fallback_up, (fallback_apps if fallback_apps is not None else {})
 
     cutoff = anchor_ts - win_duration
@@ -241,13 +246,29 @@ def compute_window_traffic(
         st = s.get("t", 0.0)
         if st < cutoff:
             break
-        tot_down += s.get("down_b", 0.0)
-        tot_up += s.get("up_b", 0.0)
-        for pname, (pd_b, pu_b) in s.get("procs", {}).items():
+        down_b = s.get("down_b", 0.0)
+        up_b = s.get("up_b", 0.0)
+        lan_down_b = min(down_b, s.get("lan_down_b", 0.0))
+        lan_up_b = min(up_b, s.get("lan_up_b", 0.0))
+        if scope == "lan":
+            tot_down += lan_down_b
+            tot_up += lan_up_b
+        elif scope == "wan":
+            tot_down += down_b - lan_down_b
+            tot_up += up_b - lan_up_b
+        else:
+            tot_down += down_b
+            tot_up += up_b
+        for pname, vals in s.get("procs", {}).items():
+            pd_b, pu_b = vals[0], vals[1]
+            lan_share = vals[2] if len(vals) > 2 else 0.0
+            factor = 1.0 if scope == "all" else (lan_share if scope == "lan" else 1.0 - lan_share)
+            if factor <= 0.0:
+                continue
             if pname not in app_bytes:
                 app_bytes[pname] = {"down": 0.0, "up": 0.0}
-            app_bytes[pname]["down"] += pd_b
-            app_bytes[pname]["up"] += pu_b
+            app_bytes[pname]["down"] += pd_b * factor
+            app_bytes[pname]["up"] += pu_b * factor
 
     return tot_down, tot_up, app_bytes
 
@@ -294,3 +315,73 @@ def find_nearest_sample(
     if min_diff <= 60.0:
         return best_item
     return None
+
+
+RAW_HISTORY_SECONDS = 3600.0
+RAW_HISTORY_POINTS = 3700          # ≥ 1 giờ dữ liệu 1 mẫu/giây
+MINUTE_HISTORY_POINTS = 1500       # ≥ 24 giờ dữ liệu trung bình theo phút
+
+
+class MinuteHistory:
+    """
+    Lịch sử nén: trung bình tốc độ theo từng phút (24 giờ chỉ tốn ~1440 điểm thay vì 86 400).
+    Mỗi điểm: (tâm phút, down_kb, up_kb, lan_down_kb, lan_up_kb).
+    """
+
+    def __init__(self, maxlen: int = MINUTE_HISTORY_POINTS):
+        self.points: deque = deque(maxlen=maxlen)
+        self._bucket_start: Optional[float] = None
+        self._sums = [0.0, 0.0, 0.0, 0.0]
+        self._count = 0
+
+    def clear(self):
+        self.points.clear()
+        self._bucket_start = None
+        self._sums = [0.0, 0.0, 0.0, 0.0]
+        self._count = 0
+
+    def add(self, ts: float, down_kb: float, up_kb: float, lan_down_kb: float = 0.0, lan_up_kb: float = 0.0):
+        bucket = float(int(ts // 60) * 60)
+        if self._bucket_start is not None and bucket != self._bucket_start:
+            self._flush()
+        if self._bucket_start is None:
+            self._bucket_start = bucket
+        for i, v in enumerate((down_kb, up_kb, lan_down_kb, lan_up_kb)):
+            self._sums[i] += float(v)
+        self._count += 1
+
+    def _current_point(self) -> Optional[Tuple[float, ...]]:
+        if self._bucket_start is None or not self._count:
+            return None
+        return (self._bucket_start + 30.0,) + tuple(v / self._count for v in self._sums)
+
+    def _flush(self):
+        pt = self._current_point()
+        if pt is not None:
+            self.points.append(pt)
+        self._bucket_start = None
+        self._sums = [0.0, 0.0, 0.0, 0.0]
+        self._count = 0
+
+    def _all_points(self) -> List[Tuple[float, ...]]:
+        pts = list(self.points)
+        cur = self._current_point()
+        if cur is not None:
+            pts.append(cur)
+        return pts
+
+    def arrays(self) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Trả về (t, down, up, lan_down, lan_up) dạng mảng numpy."""
+        pts = self._all_points()
+        if not pts:
+            empty = np.zeros(0, dtype=np.float64)
+            return empty, empty, empty, empty, empty
+        arr = np.asarray(pts, dtype=np.float64)
+        return arr[:, 0], arr[:, 1], arr[:, 2], arr[:, 3], arr[:, 4]
+
+    def nearest(self, target_t: float) -> Optional[dict]:
+        pts = self._all_points()
+        if not pts:
+            return None
+        t, d, u, _, _ = min(pts, key=lambda p: abs(p[0] - target_t))
+        return {"timestamp": t, "down_kb": d, "up_kb": u, "top_procs": []}

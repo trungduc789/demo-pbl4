@@ -20,6 +20,13 @@ class ProcessIconManager:
     def __init__(self):
         self._provider = QtWidgets.QFileIconProvider()
         self._cache: Dict[str, QtGui.QIcon] = {}
+        # Icon chữ cái dự phòng được lưu riêng để khi về sau biết đường dẫn .exe
+        # thì vẫn thay được bằng icon thật của ứng dụng.
+        self._fallback_cache: Dict[str, QtGui.QIcon] = {}
+
+    def has_real_icon(self, proc_name: str) -> bool:
+        """True nếu đã có icon thật (lấy từ file .exe) cho tiến trình này."""
+        return proc_name in self._cache
 
     def get_icon(self, exe_path: str, proc_name: str) -> QtGui.QIcon:
         if proc_name in self._cache:
@@ -32,6 +39,9 @@ class ProcessIconManager:
                 if not icon.isNull():
                     self._cache[proc_name] = icon
                     return icon
+
+        if proc_name in self._fallback_cache:
+            return self._fallback_cache[proc_name]
 
         pixmap = QtGui.QPixmap(22, 22)
         pixmap.fill(QtCore.Qt.GlobalColor.transparent)
@@ -52,7 +62,7 @@ class ProcessIconManager:
         p.end()
 
         icon = QtGui.QIcon(pixmap)
-        self._cache[proc_name] = icon
+        self._fallback_cache[proc_name] = icon
         return icon
 
 

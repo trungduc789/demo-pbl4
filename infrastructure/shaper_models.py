@@ -88,6 +88,15 @@ class AppBlockPolicy:
     firewall_rule_name: str = ""
 
 
+_INVALID_APP_NAME_CHARS = set('\\/:*?"<>|&^%;`\r\n\t')
+
+
+def is_valid_app_name(app_name: str) -> bool:
+    """Tên tiến trình hợp lệ: không rỗng, ≤ 128 ký tự, không chứa ký tự cấm trong tên file Windows / ký tự điều khiển shell."""
+    name = (app_name or "").strip()
+    return 0 < len(name) <= 128 and not any(ch in _INVALID_APP_NAME_CHARS for ch in name)
+
+
 def resolve_target_name_and_exe(
     app_name: str,
     provided_exe: str = "",

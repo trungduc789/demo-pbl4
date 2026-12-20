@@ -6,9 +6,9 @@ Bảng Danh sách Ứng dụng & Bộ lọc Bên trái của trang Traffic Monit
 - Giao tiếp với trang cha hoàn toàn qua Qt Signals.
 """
 
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, Optional
 from PyQt6 import QtWidgets, QtCore, QtGui
-from application.traffic_analytics import format_bytes, get_scope_factor
+from application.traffic_analytics import format_bytes
 
 
 class TrafficSidebarPanel(QtWidgets.QWidget):
@@ -188,7 +188,7 @@ class TrafficSidebarPanel(QtWidgets.QWidget):
         """Render bảng danh sách ứng dụng theo bộ lọc chiều và phạm vi mạng."""
         search_kw = self.search_app_input.text().strip().lower()
         current_speeds = {p.get("name", ""): p for p in proc_speeds if p.get("name")}
-        scope_factor = get_scope_factor(filter_scope)
+        # win_down / win_up / win_app_bytes đã được lọc WAN/LAN theo filter_scope ở tầng tính toán
 
         display_apps = []
         all_app_names = set(win_app_bytes.keys()) | set(current_speeds.keys())
@@ -197,8 +197,8 @@ class TrafficSidebarPanel(QtWidgets.QWidget):
                 continue
 
             accum = win_app_bytes.get(app_name, {"down": 0.0, "up": 0.0})
-            down_b = accum.get("down", 0.0) * scope_factor
-            up_b = accum.get("up", 0.0) * scope_factor
+            down_b = accum.get("down", 0.0)
+            up_b = accum.get("up", 0.0)
             tot_b = down_b + up_b
 
             cur_p = current_speeds.get(app_name)
@@ -252,8 +252,8 @@ class TrafficSidebarPanel(QtWidgets.QWidget):
             p.end()
             item_all_name.setIcon(QtGui.QIcon(pix))
 
-            total_win_down = win_down * scope_factor
-            total_win_up = win_up * scope_factor
+            total_win_down = win_down
+            total_win_up = win_up
 
             if filter_direction == "incoming":
                 item_all_down = self._make_cell(format_bytes(total_win_down), "#1E293B", bold=True)

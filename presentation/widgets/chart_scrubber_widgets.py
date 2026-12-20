@@ -89,7 +89,7 @@ class GlassWireTimelineScrubber(QtWidgets.QWidget):
         self.setFixedHeight(36)
         self.setMouseTracking(True)
         self.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-        self.history_points = deque(maxlen=2400)
+        self.history_points = deque(maxlen=3700)
         self.window_duration = 300.0
         self.slider_start: Optional[float] = None
         self.slider_end: Optional[float] = None

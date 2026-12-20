@@ -49,18 +49,17 @@ class ClientDiagnosticsMixin:
         threading.Thread(target=_probe, daemon=True, name="ClientAgent-LatencyProbe").start()
 
     def check_server_latency(self) -> Tuple[Optional[float], bool, str]:
-        """Đo độ trễ TCP tới Admin Server thông qua tầng Infrastructure."""
-        lat, ok, msg = self._get_infra_collector().measure_tcp_latency(
-            host=self.server_host,
-            port=self.server_port,
-            timeout=1.0,
-            success_msg="Kết nối TCP ổn định",
-        )
-        if ok:
-            return lat, True, msg
-        if self.net_client.is_connected():
-            return 1.0, True, "Kênh kết nối Socket chính đang mở"
-        return None, False, "Không thể kết nối tới Server"
+        """
+        Độ trễ khứ hồi (RTT) tới Admin Server, đo trên chính kết nối đã xác thực:
+        HEARTBEAT (máy con gửi) -> HEARTBEAT_ACK (Server echo lại mốc thời gian).
+        Không mở kết nối TCP mới nên không tạo phiên bắt tay dở dang trên Server.
+        """
+        if not self.net_client.is_connected():
+            return None, False, "Chưa kết nối tới Server"
+        rtt = getattr(self.net_client, "last_rtt_ms", None)
+        if rtt is None:
+            return None, False, "Đang chờ gói HEARTBEAT_ACK đầu tiên"
+        return rtt, True, "RTT HEARTBEAT ↔ ACK"
 
     def check_internet_latency(
         self, target_host: str = "8.8.8.8", target_port: int = 53, timeout: float = 1.0

@@ -5,6 +5,9 @@ Quản lý Chính sách An ninh 2 Lớp (2-Tier Policy) cho Client Agent (Client
 - Ủy quyền lưu trữ và định dạng Nhật ký Kiểm toán (Audit Log) cho `application.audit_logger`.
 """
 
+import json
+import os
+import sys
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -20,8 +23,86 @@ from application.audit_logger import (
 from utils.safe_print import safe_print as print
 
 
+ADMIN_POLICY_FILE = "admin_policies.json"
+
+
 class ClientPolicyMixin:
     """Mixin cung cấp bộ xử lý lệnh từ xa, chính sách 2 lớp và nhật ký kiểm toán cho ClientAgentService."""
+
+    # ------------------------------------------------------------------
+    # LƯU / KHÔI PHỤC CHÍNH SÁCH ADMIN (giữ hiệu lực qua các lần khởi động lại Agent)
+    # ------------------------------------------------------------------
+    def _admin_policy_path(self) -> str:
+        custom = getattr(self, "admin_policy_path", None) or os.environ.get("PBL4_ADMIN_POLICY_FILE")
+        if custom:
+            return custom
+        if getattr(sys, "frozen", False):
+            base = os.path.dirname(sys.executable)
+        else:
+            base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        return os.path.join(base, "config", ADMIN_POLICY_FILE)
+
+    def _admin_policy_entries(self) -> List[Dict[str, Any]]:
+        return [
+            dict(pol) for pol in self.active_policies.values()
+            if pol.get("locked_by_admin", pol.get("source", "ADMIN") == "ADMIN")
+        ]
+
+    def get_admin_blocked_apps(self) -> set:
+        """Tên các ứng dụng đang bị Admin chặn (dùng khi thoát để giữ lại luật Firewall)."""
+        return {p.get("app", "") for p in self._admin_policy_entries() if p.get("action") == "BLOCK"}
+
+    def _save_admin_policies(self) -> None:
+        path = self._admin_policy_path()
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self._admin_policy_entries(), f, ensure_ascii=False, indent=2)
+            os.replace(tmp, path)
+        except OSError as e:
+            print(f"[ClientAgent] Không lưu được chính sách Admin: {e}")
+
+    def restore_admin_policies(self) -> int:
+        """Đọc file chính sách Admin đã lưu và áp dụng lại khi Agent khởi động. Trả về số chính sách khôi phục."""
+        path = self._admin_policy_path()
+        if not os.path.exists(path):
+            return 0
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+        except (OSError, ValueError) as e:
+            print(f"[ClientAgent] File chính sách Admin bị hỏng, bỏ qua: {e}")
+            return 0
+        if not isinstance(saved, list):
+            return 0
+
+        restored = 0
+        for pol in saved:
+            if not isinstance(pol, dict):
+                continue
+            app = str(pol.get("app", "")).strip()
+            is_block = pol.get("action") == "BLOCK"
+            action = CommandAction.BLOCK_APP.value if is_block else CommandAction.THROTTLE_SET.value
+            direction = str(pol.get("direction") or "both")
+            limit = float(pol.get("limit_kbps") or 0.0)
+            try:
+                ok, msg = self._execute_shaper_command(action, app, direction, limit)
+            except Exception as e:
+                ok, msg = False, str(e)
+            if ok:
+                self._update_admin_policy_state(action, app, direction, limit, persist=False)
+                restored += 1
+            self.add_audit_log(
+                "Client Agent",
+                "RESTORE_ADMIN_POLICY",
+                app or "*",
+                "SUCCESS" if ok else "FAILED",
+                f"Khôi phục chính sách Admin đã lưu ({'Chặn' if is_block else f'{limit:.0f} KB/s'}): {msg}",
+            )
+        if restored:
+            print(f"[ClientAgent] Đã khôi phục {restored} chính sách Admin từ lần chạy trước.")
+        return restored
 
     def _init_initial_audit_log(self):
         """Khởi tạo mục nhật ký ban đầu khi khởi động Agent."""
@@ -97,8 +178,15 @@ class ClientPolicyMixin:
 
         return False, f"Hành động không xác định: {action}"
 
-    def _update_admin_policy_state(self, action: str, app_name: str, direction: str, limit_kbps: float):
-        """Cập nhật bảng active_policies sau khi lệnh từ Admin thực thi thành công."""
+    def _update_admin_policy_state(
+        self, action: str, app_name: str, direction: str, limit_kbps: float, persist: bool = True
+    ):
+        """Cập nhật bảng active_policies sau khi lệnh từ Admin thực thi thành công (và lưu xuống file)."""
+        self._apply_admin_policy_state(action, app_name, direction, limit_kbps)
+        if persist:
+            self._save_admin_policies()
+
+    def _apply_admin_policy_state(self, action: str, app_name: str, direction: str, limit_kbps: float):
         app_key = app_name.lower()
         if action == CommandAction.BLOCK_APP.value:
             self._remove_policy_entry(app_key)

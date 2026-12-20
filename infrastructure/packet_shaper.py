@@ -23,6 +23,7 @@ from infrastructure.shaper_models import (
     ALIAS_MAP,
     AppThrottlePolicy,
     AppBlockPolicy,
+    is_valid_app_name,
     resolve_target_name_and_exe,
 )
 from infrastructure.firewall_helper import (
@@ -280,6 +281,8 @@ class WinDivertPacketShaper:
             )
             print(f"[PacketShaper Admin Error] {err_msg}")
             return False, err_msg
+        if not is_valid_app_name(app_name):
+            return False, f"Tên ứng dụng không hợp lệ: {app_name!r}"
 
         canonical_name, real_exe, pids = self._resolve_target_name_and_exe(app_name, exe_path)
         target = canonical_name or app_name
@@ -377,6 +380,8 @@ class WinDivertPacketShaper:
 
         if limit_kbps <= 0:
             return False, "Mức giới hạn băng thông phải lớn hơn 0 KB/s."
+        if not is_valid_app_name(app_name):
+            return False, f"Tên ứng dụng không hợp lệ: {app_name!r}"
 
         canonical_name, _, _ = self._resolve_target_name_and_exe(app_name)
         target = canonical_name or (app_name if app_name.lower().endswith(".exe") else f"{app_name}.exe")
@@ -520,6 +525,34 @@ class WinDivertPacketShaper:
         if limit_kbps <= 1.0:
             return self.block_app(target_app, direction=direction)
         return self.apply_limit(target_app, limit_kbps=limit_kbps, direction=direction)
+
+    def shutdown(self, keep_firewall_apps: Optional[Set[str]] = None) -> None:
+        """
+        Giải phóng WinDivert khi Agent thoát.
+        - Luật Windows Firewall của các ứng dụng trong `keep_firewall_apps` (lệnh chặn của Admin) được GIỮ LẠI,
+          nên ứng dụng vẫn bị chặn kể cả khi Agent đã tắt. Lần khởi động sau Agent sẽ dọn và áp dụng lại.
+        - Các chính sách còn lại (chặn cục bộ, bóp băng thông) được gỡ bỏ như bình thường.
+        """
+        def _base(name: str) -> str:
+            n = (name or "").lower().strip()
+            return n[:-4] if n.endswith(".exe") else n
+
+        keep = {_base(k) for k in (keep_firewall_apps or set())}
+        with self._lock:
+            block_policies = list(self.blocked_apps.values())
+            self.blocked_apps.clear()
+            self.blocked_ports.clear()
+            self.blocked_pids.clear()
+
+        for pol in block_policies:
+            if _base(pol.target_app) not in keep and _base(pol.app_key) not in keep:
+                self._remove_windows_firewall_rule(pol.target_app)
+
+        self._stop_engine_threads()
+        with self._lock:
+            self.throttled_apps.clear()
+            self.port_to_throttle_app.clear()
+            self._port_last_seen.clear()
 
     def stop(self) -> Tuple[bool, str]:
         """Gỡ bỏ toàn bộ chặn và bóp băng thông."""

@@ -327,17 +327,17 @@ class RemoteFleetDataSource(DashboardDataSource):
 
     def get_connections(self) -> List[Dict]:
         if self.fleet_service and hasattr(self.fleet_service, "get_connections"):
-            return self.fleet_service.get_connections()
+            return self.fleet_service.get_connections(self.device_uuid)
         return []
 
     def get_raw_tcp_connections(self) -> List[Any]:
         if self.fleet_service and hasattr(self.fleet_service, "get_raw_tcp_connections"):
-            return self.fleet_service.get_raw_tcp_connections()
+            return self.fleet_service.get_raw_tcp_connections(self.device_uuid)
         return []
 
     def resolve_executable_path(self, pid: int) -> str:
         if self.fleet_service and hasattr(self.fleet_service, "resolve_executable_path"):
-            return self.fleet_service.resolve_executable_path(pid)
+            return self.fleet_service.resolve_executable_path(pid, self.device_uuid)
         return ""
 
     def apply_app_policy(

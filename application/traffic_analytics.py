@@ -14,12 +14,12 @@ from application.wave_chart_math import (
     find_nearest_sample,
 )
 from application.network_classifier import (
-    PRIVATE_IP_PREFIXES,
     format_bytes,
     format_speed,
     format_ceiling_label,
     is_private_or_loopback_ip,
-    get_scope_factor,
+    compute_lan_share_by_pid,
+    split_sample_lan_bytes,
     classify_protocol_by_port,
     classify_network_region,
     aggregate_connections_usage,
@@ -28,7 +28,6 @@ from application.network_classifier import (
 __all__ = [
     "TIME_SCALE_CONFIGS",
     "CEILING_TIERS_KB",
-    "PRIVATE_IP_PREFIXES",
     "format_bytes",
     "format_speed",
     "format_ceiling_label",
@@ -37,7 +36,8 @@ __all__ = [
     "compute_window_traffic",
     "find_nearest_sample",
     "is_private_or_loopback_ip",
-    "get_scope_factor",
+    "compute_lan_share_by_pid",
+    "split_sample_lan_bytes",
     "classify_protocol_by_port",
     "classify_network_region",
     "aggregate_connections_usage",

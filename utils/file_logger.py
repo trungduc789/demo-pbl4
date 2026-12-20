@@ -171,12 +171,34 @@ class FileLogger:
             status = "FAILED"
         elif "DENIED" in raw_line:
             status = "DENIED"
+
+        # Tách các trường "Khóa: Giá trị" ngăn cách bởi "|" để giao diện hiển thị theo cột
+        target = ""
+        policy_type = ""
+        extra_parts = []
+        for part in details.split("|"):
+            part = part.strip()
+            if not part:
+                continue
+            key, sep, val = part.partition(":")
+            key, val = key.strip(), val.strip()
+            if sep and key == "Tiến trình":
+                target = val
+            elif sep and key == "Loại":
+                policy_type = val
+            elif sep and key == "Trạng thái":
+                continue
+            else:
+                extra_parts.append(part)
         return {
             "raw": raw_line,
             "timestamp": ts,
             "action": action,
             "details": details,
             "status": status,
+            "target": target,
+            "policy_type": policy_type,
+            "summary": "  ·  ".join(extra_parts),
         }
 
     @classmethod

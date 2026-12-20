@@ -10,10 +10,9 @@ Cửa sổ Chính Ứng dụng Giám sát & Điều tiết Băng thông (Bandwid
 """
 
 import time
-from collections import deque
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional
 import numpy as np
-from PyQt6 import QtWidgets, QtCore, QtGui
+from PyQt6 import QtWidgets, QtCore
 
 from application.monitor_service import MonitorService
 from application.data_source import DashboardDataSource, create_data_source
@@ -32,6 +31,7 @@ from presentation.glasswire_icons import (
     get_network_scanner_icon,
     get_fleet_icon,
 )
+from presentation import ui_theme as ui
 from presentation.traffic_monitor_page import TrafficMonitorPage
 from presentation.protect_view import GlassWireProtectView
 from presentation.admin_fleet_view import AdminFleetView
@@ -154,7 +154,7 @@ class BandwidthDashboard(QtWidgets.QMainWindow):
             }
             QLineEdit:focus, QComboBox:focus { border: 1.5px solid #2563EB; }
             QScrollArea, QScrollArea > QWidget > QWidget { background-color: #FFFFFF; border: none; }
-        """)
+        """ + ui.GLOBAL_EXTRAS)
 
         container = QtWidgets.QWidget()
         container.setObjectName("centralContainer")
@@ -213,21 +213,28 @@ class BandwidthDashboard(QtWidgets.QMainWindow):
     # =========================================================================
     # KẾT NỐI TẦNG APPLICATION THÔNG QUA DATA SOURCE STRATEGY
     # =========================================================================
+    def _active_source(self) -> DashboardDataSource:
+        """Nguồn dữ liệu luôn trỏ đúng máy con đang được chọn (chế độ Admin)."""
+        if self.is_admin_mode and hasattr(self.data_source, "set_target_device"):
+            if getattr(self.data_source, "device_uuid", None) != self.selected_device_uuid:
+                self.data_source.set_target_device(self.selected_device_uuid)
+        return self.data_source
+
     def _get_raw_tcp_connections(self) -> List:
         try:
-            return self.data_source.get_raw_tcp_connections()
+            return self._active_source().get_raw_tcp_connections()
         except Exception:
             return []
 
     def _resolve_process_exe(self, pid: int) -> str:
         try:
-            return self.data_source.resolve_executable_path(pid)
+            return self._active_source().resolve_executable_path(pid)
         except Exception:
             return ""
 
     def _get_active_connections(self) -> List[Dict]:
         try:
-            return self.data_source.get_connections()
+            return self._active_source().get_connections()
         except Exception as e:
             print(f"[Dashboard Connections Error] {e}")
             return []
@@ -422,17 +429,11 @@ class BandwidthDashboard(QtWidgets.QMainWindow):
             self.lbl_offline_notice.setVisible(is_off)
 
         if is_off:
-            tp.lbl_live_badge.setText("🔴 OFFLINE")
-            tp.lbl_live_badge.setStyleSheet(
-                "color: #DC2626; font-weight: bold; font-size: 11px; padding: 3px 8px; "
-                "background-color: #FEF2F2; border-radius: 4px; border: 1px solid #FECACA;"
-            )
+            tp.lbl_live_badge.setText("OFFLINE")
+            tp.lbl_live_badge.setStyleSheet(ui.status_chip("danger"))
         elif not tp.is_paused:
-            tp.lbl_live_badge.setText("● LIVE")
-            tp.lbl_live_badge.setStyleSheet(
-                "color: #059669; font-weight: bold; font-size: 11px; padding: 3px 8px; "
-                "background-color: #ECFDF5; border-radius: 4px; border: 1px solid #A7F3D0;"
-            )
+            tp.lbl_live_badge.setText("LIVE")
+            tp.lbl_live_badge.setStyleSheet(ui.status_chip("success"))
 
         if is_off and not tp._is_monitored_device_offline:
             tp._is_monitored_device_offline = True
@@ -444,6 +445,8 @@ class BandwidthDashboard(QtWidgets.QMainWindow):
                 tp.down_points.append((drop_ts, 0.0))
             if not tp.up_points or tp.up_points[-1][1] != 0.0:
                 tp.up_points.append((drop_ts, 0.0))
+            tp.lan_down_points.append((drop_ts, 0.0))
+            tp.lan_up_points.append((drop_ts, 0.0))
             if not tp.point_history or tp.point_history[-1].get("down_kb", 0.0) != 0.0 or tp.point_history[-1].get("up_kb", 0.0) != 0.0:
                 tp.point_history.append({"timestamp": drop_ts, "down_kb": 0.0, "up_kb": 0.0, "top_procs": []})
                 tp.timeline_scrubber.add_point(drop_ts, 0.0)
@@ -499,6 +502,10 @@ class BandwidthDashboard(QtWidgets.QMainWindow):
         tp.up_points.extend((t, 0.0) for t in init_times)
         tp.point_history.clear()
         tp.window_sample_history.clear()
+        tp.minute_history.clear()
+        tp.lan_down_points.clear()
+        tp.lan_up_points.clear()
+        tp._lan_share_ts = 0.0
         tp.app_accumulated_bytes = {"All apps": {"down": 0.0, "up": 0.0}}
         self.app_accumulated_bytes = tp.app_accumulated_bytes
         tp.total_accumulated_down = 0.0
@@ -511,6 +518,7 @@ class BandwidthDashboard(QtWidgets.QMainWindow):
                 tp.up_points.append((ts, u_val))
             for (ts, d_val), (_, u_val) in zip(list(dev_st.download_history), list(dev_st.upload_history)):
                 tp.point_history.append({"timestamp": ts, "down_kb": d_val, "up_kb": u_val, "top_procs": []})
+                tp.minute_history.add(ts, d_val, u_val)
                 tp.window_sample_history.append({
                     "t": ts,
                     "down_b": d_val * 1024.0 * UPDATE_INTERVAL,
@@ -565,6 +573,8 @@ class BandwidthDashboard(QtWidgets.QMainWindow):
                 )
             elif hasattr(self.protect_view, "sync_fleet_devices_if_changed"):
                 self.protect_view.sync_fleet_devices_if_changed()
+            if hasattr(self.protect_view, "sync_remote_policies"):
+                self.protect_view.sync_remote_policies()
 
         if self.selected_device_uuid:
             dev_state = self.fleet_service.get_device_state(self.selected_device_uuid)

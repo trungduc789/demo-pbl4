@@ -17,6 +17,8 @@ from models.network_protocol import (
     DeviceRegistrationData,
     SpeedMetricsData,
     ProcessMetricData,
+    PolicyReportData,
+    ConnectionReportData,
     TelemetryPacket,
 )
 from models.network_sample import RawNetworkSample, BandwidthSpeed
@@ -30,8 +32,13 @@ from application.client_diagnostics import ClientDiagnosticsMixin
 from application.process_aggregator import (
     aggregate_etw_samples_to_dicts,
     sync_shaper_speeds_to_metric_list,
+    resolve_executable_path_cached,
+    resolve_pid_info,
 )
 from utils.safe_print import safe_print as print
+
+CONNECTION_REPORT_INTERVAL = 3.0   # Gửi danh sách kết nối TCP lên Admin mỗi 3 giây
+MAX_REPORTED_CONNECTIONS = 300     # Giới hạn số kết nối mỗi lần gửi (gói tin ~ vài chục KB)
 
 
 class ClientAgentService(ClientPolicyMixin, ClientDiagnosticsMixin):
@@ -78,6 +85,7 @@ class ClientAgentService(ClientPolicyMixin, ClientDiagnosticsMixin):
         self.total_tx_bytes: int = 0
         self.total_rx_bytes: int = 0
         self.proc_info_cache: Dict[int, Tuple[str, str]] = {}
+        self._last_conn_report_ts: float = 0.0
         self.active_policies: Dict[str, Dict] = {}
         self.latest_down_kbps: float = 0.0
         self.latest_up_kbps: float = 0.0
@@ -148,6 +156,7 @@ class ClientAgentService(ClientPolicyMixin, ClientDiagnosticsMixin):
         if self._is_running.is_set():
             return
         self._is_running.set()
+        self.restore_admin_policies()
         self.net_client.start()
         self._telemetry_thread = threading.Thread(
             target=self._telemetry_loop, daemon=True, name="ClientAgent-Telemetry"
@@ -170,13 +179,47 @@ class ClientAgentService(ClientPolicyMixin, ClientDiagnosticsMixin):
                 pass
             self.etw_consumer = None
 
+        # Lệnh chặn của Admin vẫn có hiệu lực sau khi Agent thoát (luật Firewall được giữ lại);
+        # chính sách cục bộ và bóp băng thông được gỡ vì không còn tiến trình nào thực thi.
+        admin_blocked = self.get_admin_blocked_apps()
         try:
-            self.packet_shaper.unblock_all()
-            self.packet_shaper.remove_limit()
-        except Exception:
-            pass
+            if hasattr(self.packet_shaper, "shutdown"):
+                self.packet_shaper.shutdown(keep_firewall_apps=admin_blocked)
+            else:
+                self.packet_shaper.unblock_all()
+                self.packet_shaper.remove_limit()
+        except Exception as e:
+            print(f"[ClientAgent] Lỗi khi giải phóng PacketShaper: {e}")
 
-        print("[ClientAgent] Agent Service đã dừng an toàn.")
+        print(
+            f"[ClientAgent] Agent Service đã dừng an toàn "
+            f"(giữ {len(admin_blocked)} luật chặn của Admin trong Windows Firewall)."
+        )
+
+    def build_connection_report(self, raw_conns: List[Any]) -> List[ConnectionReportData]:
+        """
+        Chuyển danh sách kết nối TCP thô thành báo cáo gửi lên Admin.
+        Ưu tiên kết nối có địa chỉ đích (ESTABLISHED...) và giới hạn số lượng để gói tin nhỏ gọn.
+        """
+        with_remote = [c for c in raw_conns if getattr(c, "remote_ip", None)]
+        listening = [c for c in raw_conns if not getattr(c, "remote_ip", None)]
+        report: List[ConnectionReportData] = []
+        for conn in (with_remote + listening)[:MAX_REPORTED_CONNECTIONS]:
+            pid = int(conn.pid or 0)
+            proc_name, _ = resolve_pid_info(self.collector, self.proc_info_cache, pid, zero_pid_name="System")
+            report.append(
+                ConnectionReportData(
+                    pid=pid,
+                    process_name=proc_name,
+                    protocol=conn.protocol or "TCP",
+                    local_ip=conn.local_ip or "",
+                    local_port=int(conn.local_port or 0),
+                    remote_ip=conn.remote_ip or "",
+                    remote_port=int(conn.remote_port or 0),
+                    state=conn.state or "UNKNOWN",
+                )
+            )
+        return report
 
     def _collect_top_process_metrics(self, time_delta: float) -> List[ProcessMetricData]:
         """Thu thập danh sách ProcessMetricData từ MonitorService dùng chung hoặc từ ETW Consumer riêng."""
@@ -216,6 +259,42 @@ class ClientAgentService(ClientPolicyMixin, ClientDiagnosticsMixin):
         top_procs.sort(key=lambda p: (p.down_kbps + p.up_kbps), reverse=True)
         return top_procs[:15]
 
+    def resolve_executable_path(self, pid: int) -> str:
+        """Phân giải đường dẫn file .exe từ PID (dùng cache tiến trình của Agent) để giao diện lấy icon ứng dụng."""
+        try:
+            pid = int(pid or 0)
+        except (TypeError, ValueError):
+            return ""
+        if pid <= 0:
+            return ""
+        monitor = getattr(self, "monitor_service", None)
+        if monitor is not None and hasattr(monitor, "resolve_executable_path"):
+            try:
+                return monitor.resolve_executable_path(pid) or ""
+            except Exception:
+                return ""
+        try:
+            return resolve_executable_path_cached(self.collector, self.proc_info_cache, pid)
+        except Exception:
+            return ""
+
+    def build_policy_report(self) -> List[PolicyReportData]:
+        """Ảnh chụp các chính sách đang thực thi (cả Admin lẫn Cục bộ) để báo cáo lên Server."""
+        report: List[PolicyReportData] = []
+        for key, pol in list(self.active_policies.items()):
+            is_admin = bool(pol.get("locked_by_admin", pol.get("source", "ADMIN") == "ADMIN"))
+            report.append(
+                PolicyReportData(
+                    app=str(pol.get("app", key)),
+                    action=str(pol.get("action", "BLOCK")),
+                    limit_kbps=float(pol.get("limit_kbps", 0.0)),
+                    direction=str(pol.get("direction", "both")),
+                    source="ADMIN" if is_admin else "LOCAL",
+                    applied_at=float(pol.get("time", 0.0)),
+                )
+            )
+        return report
+
     def _telemetry_loop(self):
         """Vòng lặp thu thập telemetry định kỳ và đẩy lên Server."""
         while self._is_running.is_set():
@@ -244,9 +323,14 @@ class ClientAgentService(ClientPolicyMixin, ClientDiagnosticsMixin):
                 ram_pct = sys_stats.get("ram_percent", 0.0)
 
                 try:
-                    active_conns_count = len(self.collector.collect_tcp_connections())
+                    raw_conns = self.collector.collect_tcp_connections()
                 except Exception:
-                    active_conns_count = 0
+                    raw_conns = []
+                active_conns_count = len(raw_conns)
+                connection_report = None
+                if time.time() - self._last_conn_report_ts >= CONNECTION_REPORT_INTERVAL:
+                    connection_report = self.build_connection_report(raw_conns)
+                    self._last_conn_report_ts = time.time()
 
                 self.latest_down_kbps = round(speed.download_speed_kb, 2)
                 self.latest_up_kbps = round(speed.upload_speed_kb, 2)
@@ -266,6 +350,8 @@ class ClientAgentService(ClientPolicyMixin, ClientDiagnosticsMixin):
                     system_stats={"cpu_percent": float(cpu_pct), "ram_percent": float(ram_pct)},
                     top_processes=top_procs,
                     active_conns_count=active_conns_count,
+                    active_policies=self.build_policy_report(),
+                    connections=connection_report,
                 )
 
                 if self.net_client.is_connected():

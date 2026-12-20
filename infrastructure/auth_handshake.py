@@ -68,8 +68,13 @@ def perform_server_handshake(
         print(f"[NetServer Auth Failed] Sai chữ ký HMAC xác thực từ {handler.addr} (UUID: {reg.device_uuid})")
         return None
 
-    if not reg.ip_address:
-        reg.ip_address = handler.addr[0]
+    # Ưu tiên địa chỉ nguồn thật của kết nối TCP (không tin IP do máy con tự khai).
+    # Chỉ dùng IP tự khai khi máy con chạy cùng máy với Server (địa chỉ nguồn là loopback).
+    observed_ip = str(handler.addr[0]) if handler.addr else ""
+    if observed_ip and not observed_ip.startswith("127.") and observed_ip != "::1":
+        reg.ip_address = observed_ip
+    elif not reg.ip_address:
+        reg.ip_address = observed_ip
 
     session_key = derive_session_key(psk_bytes, nonce_server, nonce_agent)
     handler.session_key = session_key

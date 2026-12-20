@@ -82,6 +82,19 @@ class NetworkCollector:
         except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
             return None
 
+    def find_local_executable_by_name(self, process_name: str) -> str:
+        """Tìm đường dẫn .exe của một tiến trình CÙNG TÊN đang chạy trên máy này (dùng lấy icon ứng dụng)."""
+        target = (process_name or "").lower().strip()
+        if not target:
+            return ""
+        for proc in psutil.process_iter(["name", "exe"]):
+            try:
+                if (proc.info.get("name") or "").lower() == target and proc.info.get("exe"):
+                    return proc.info["exe"]
+            except (psutil.Error, OSError):
+                continue
+        return ""
+
     def collect_system_stats(self) -> Dict[str, float]:
         """Thu thập phần trăm sử dụng CPU và RAM hiện tại của hệ thống."""
         try:

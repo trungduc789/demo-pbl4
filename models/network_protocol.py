@@ -16,6 +16,7 @@ class MessageType(str, Enum):
     REGISTER = "REGISTER"                # Client đăng ký thông tin máy + HMAC xác thực
     REGISTER_OK = "REGISTER_OK"          # Server xác nhận đăng ký thành công (Mutual Auth)
     HEARTBEAT = "HEARTBEAT"              # Giữ kết nối (Keep-Alive)
+    HEARTBEAT_ACK = "HEARTBEAT_ACK"      # Server phản hồi Heartbeat (Client dùng để phát hiện Server treo & đo RTT)
     TELEMETRY = "TELEMETRY"              # Số liệu đo đạc thời gian thực từ Client gửi lên
     TELEMETRY_ACK = "TELEMETRY_ACK"      # Server xác nhận đã tiếp nhận Telemetry thành công
     COMMAND = "COMMAND"                  # Lệnh can thiệp từ Admin gửi xuống Client
@@ -105,6 +106,60 @@ class ProcessMetricData:
 
 
 @dataclass
+class PolicyReportData:
+    """Một chính sách đang thực thi trên máy con, được báo cáo lên Server trong gói TELEMETRY."""
+    app: str
+    action: str                 # "BLOCK" hoặc "THROTTLE"
+    limit_kbps: float = 0.0
+    direction: str = "both"
+    source: str = "ADMIN"       # "ADMIN" (Admin Enforced) hoặc "LOCAL" (Local Self-Protect)
+    applied_at: float = 0.0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> PolicyReportData:
+        return cls(
+            app=str(data.get("app", "")),
+            action=str(data.get("action", "BLOCK")),
+            limit_kbps=float(data.get("limit_kbps", 0.0)),
+            direction=str(data.get("direction", "both")),
+            source=str(data.get("source", "ADMIN")),
+            applied_at=float(data.get("applied_at", 0.0)),
+        )
+
+
+@dataclass
+class ConnectionReportData:
+    """Một kết nối socket TCP đang mở trên máy con (gửi định kỳ để Admin xem đúng kết nối của máy đó)."""
+    pid: int
+    process_name: str
+    protocol: str
+    local_ip: str
+    local_port: int
+    remote_ip: str = ""
+    remote_port: int = 0
+    state: str = "UNKNOWN"
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> ConnectionReportData:
+        return cls(
+            pid=int(data.get("pid", 0) or 0),
+            process_name=str(data.get("process_name", "")),
+            protocol=str(data.get("protocol", "TCP")),
+            local_ip=str(data.get("local_ip", "")),
+            local_port=int(data.get("local_port", 0) or 0),
+            remote_ip=str(data.get("remote_ip", "") or ""),
+            remote_port=int(data.get("remote_port", 0) or 0),
+            state=str(data.get("state", "UNKNOWN")),
+        )
+
+
+@dataclass
 class TelemetryPacket:
     """Gói tin số liệu đo lường định kỳ gửi từ Client lên Server."""
     device_uuid: str
@@ -113,9 +168,14 @@ class TelemetryPacket:
     system_stats: Dict[str, float] = field(default_factory=dict)
     top_processes: List[ProcessMetricData] = field(default_factory=list)
     active_conns_count: int = 0
+    # Danh sách chính sách thực tế trên máy con. None = máy con không báo cáo (phiên bản cũ / bot giả lập),
+    # khi đó Server giữ nguyên trạng thái đã biết thay vì xóa sạch.
+    active_policies: Optional[List[PolicyReportData]] = None
+    # Danh sách kết nối TCP của máy con (gửi thưa hơn, vd 3 giây/lần). None = gói này không kèm danh sách.
+    connections: Optional[List[ConnectionReportData]] = None
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        data = {
             "device_uuid": self.device_uuid,
             "timestamp": self.timestamp,
             "speeds": self.speeds.to_dict(),
@@ -123,11 +183,18 @@ class TelemetryPacket:
             "top_processes": [p.to_dict() for p in self.top_processes],
             "active_conns_count": self.active_conns_count,
         }
+        if self.active_policies is not None:
+            data["active_policies"] = [p.to_dict() for p in self.active_policies]
+        if self.connections is not None:
+            data["connections"] = [c.to_dict() for c in self.connections]
+        return data
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> TelemetryPacket:
         raw_speeds = data.get("speeds", {})
         raw_procs = data.get("top_processes", [])
+        raw_pols = data.get("active_policies", None)
+        raw_conns = data.get("connections", None)
         return cls(
             device_uuid=data.get("device_uuid", ""),
             timestamp=float(data.get("timestamp", time.time())),
@@ -135,6 +202,14 @@ class TelemetryPacket:
             system_stats=data.get("system_stats", {}),
             top_processes=[ProcessMetricData.from_dict(p) for p in raw_procs],
             active_conns_count=int(data.get("active_conns_count", 0)),
+            active_policies=(
+                [PolicyReportData.from_dict(p) for p in raw_pols if isinstance(p, dict)]
+                if isinstance(raw_pols, list) else None
+            ),
+            connections=(
+                [ConnectionReportData.from_dict(c) for c in raw_conns if isinstance(c, dict)]
+                if isinstance(raw_conns, list) else None
+            ),
         )
 
 

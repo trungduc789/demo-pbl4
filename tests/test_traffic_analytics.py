@@ -22,7 +22,8 @@ from application.traffic_analytics import (
     classify_protocol_by_port,
     classify_network_region,
     aggregate_connections_usage,
-    get_scope_factor,
+    compute_lan_share_by_pid,
+    split_sample_lan_bytes,
 )
 
 
@@ -121,7 +122,8 @@ class TestTrafficAnalyticsPureFunctions(unittest.TestCase):
         self.assertEqual(classify_protocol_by_port(9988), "PBL4 Control Channel (9988)")
 
         self.assertIn("LAN", classify_network_region("192.168.1.1"))
-        self.assertIn("Google", classify_network_region("8.8.8.8"))
+        self.assertIn("WAN", classify_network_region("8.8.8.8"))
+        self.assertIn("Link-local", classify_network_region("169.254.67.158"))
         self.assertIn("WAN", classify_network_region("93.184.216.34"))
 
         conns = [
@@ -133,9 +135,33 @@ class TestTrafficAnalyticsPureFunctions(unittest.TestCase):
         self.assertEqual(total, 3)
         self.assertEqual(hosts["8.8.8.8:53"], 1)
         self.assertEqual(protos["HTTPS (TCP/443)"], 1)
-        self.assertEqual(regions["Google Cloud / DNS"], 2)
-        self.assertEqual(get_scope_factor("wan"), 0.98)
-        self.assertEqual(get_scope_factor("lan"), 0.05)
+        self.assertEqual(regions["Internet (WAN)"], 2)
+        self.assertEqual(regions["Mạng nội bộ LAN"], 1)
+
+    def test_lan_share_by_process_connections(self):
+        """Tỉ lệ LAN của mỗi tiến trình suy ra từ chính các kết nối của nó (không dùng hệ số cố định)."""
+        class C:
+            def __init__(self, pid, ip):
+                self.pid, self.remote_ip = pid, ip
+        conns = [C(10, "192.168.1.5"), C(10, "192.168.1.6"), C(20, "8.8.8.8"), C(30, "10.0.0.2"), C(30, "1.1.1.1")]
+        by_pid, _ = compute_lan_share_by_pid(conns)
+        self.assertEqual(by_pid[10], 1.0)
+        self.assertEqual(by_pid[20], 0.0)
+        self.assertEqual(by_pid[30], 0.5)
+        procs = [
+            {"pid": 10, "name": "smb.exe", "down_kb": 100.0, "up_kb": 10.0},
+            {"pid": 20, "name": "chrome.exe", "down_kb": 50.0, "up_kb": 0.0},
+            {"pid": 30, "name": "app.exe", "down_kb": 20.0, "up_kb": 4.0},
+        ]
+        lan_d, lan_u, shares = split_sample_lan_bytes(procs, by_pid)
+        self.assertAlmostEqual(lan_d, 110.0)
+        self.assertAlmostEqual(lan_u, 12.0)
+        self.assertEqual(shares["chrome.exe"], 0.0)
+
+    def test_private_ip_uses_standard_ranges(self):
+        self.assertFalse(is_private_or_loopback_ip("172.200.1.1"))   # công cộng (trước đây bị nhầm là LAN)
+        self.assertTrue(is_private_or_loopback_ip("172.20.1.1"))
+        self.assertTrue(is_private_or_loopback_ip("fd00::1"))
 
 
 if __name__ == "__main__":

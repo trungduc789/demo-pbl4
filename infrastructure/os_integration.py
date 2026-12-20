@@ -18,6 +18,38 @@ import psutil
 from models.network_protocol import DeviceRegistrationData
 
 
+def _is_usable_ipv4(ip: str) -> bool:
+    """Loại bỏ loopback (127.x) và địa chỉ tự cấp APIPA (169.254.x — card mạng không nhận được DHCP)."""
+    return bool(ip) and "." in ip and not ip.startswith("127.") and not ip.startswith("169.254.") and ip != "0.0.0.0"
+
+
+def detect_primary_ipv4(probe_host: str = "8.8.8.8") -> str:
+    """
+    Tìm IPv4 của card mạng đang định tuyến chính:
+    1. Hỏi bảng định tuyến bằng socket UDP 'connect' (không gửi gói nào ra ngoài).
+    2. Nếu không có route ra ngoài: chọn IPv4 hợp lệ đầu tiên của card đang bật (bỏ APIPA/loopback).
+    """
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect((probe_host, 80))
+            ip = s.getsockname()[0]
+            if _is_usable_ipv4(ip):
+                return ip
+    except OSError:
+        pass
+    try:
+        stats = psutil.net_if_stats()
+        for iface_name, addrs in psutil.net_if_addrs().items():
+            if iface_name in stats and not stats[iface_name].isup:
+                continue
+            for addr in addrs:
+                if addr.family == socket.AF_INET and _is_usable_ipv4(addr.address):
+                    return addr.address
+    except (OSError, psutil.Error):
+        pass
+    return "127.0.0.1"
+
+
 def generate_device_info(agent_version: str = "1.0.0") -> Tuple[str, DeviceRegistrationData]:
     """Tạo UUID phần cứng ổn định và thu thập thông tin định danh hệ thống của máy trạm."""
     hostname = platform.node() or "unknown-host"
@@ -27,21 +59,7 @@ def generate_device_info(agent_version: str = "1.0.0") -> Tuple[str, DeviceRegis
     mac_str = ":".join(f"{(mac_num >> (8 * i)) & 0xFF:02X}" for i in reversed(range(6)))
     stable_uuid = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"{hostname}-{mac_num}"))
 
-    local_ip = "127.0.0.1"
-    try:
-        for _iface_name, addrs in psutil.net_if_addrs().items():
-            for addr in addrs:
-                if addr.family == psutil.AF_LINK or not hasattr(addr, "address"):
-                    continue
-                if addr.address.startswith("127.") or addr.address == "::1":
-                    continue
-                if "." in addr.address:
-                    local_ip = addr.address
-                    break
-            if local_ip != "127.0.0.1":
-                break
-    except Exception:
-        pass
+    local_ip = detect_primary_ipv4()
 
     reg_data = DeviceRegistrationData(
         device_uuid=stable_uuid,
@@ -83,6 +101,56 @@ def measure_tcp_latency(
         return None, False, "Không thể kết nối tới đích"
 
 
+_GATEWAY_CACHE: Dict[str, Any] = {"ts": 0.0, "value": ""}
+
+
+def _parse_windows_default_gateway(route_output: str, routing_ip: str = "") -> str:
+    """Đọc gateway mặc định từ kết quả lệnh 'route print -4' (dòng Network Destination = 0.0.0.0)."""
+    candidates = []
+    for line in route_output.splitlines():
+        parts = line.split()
+        if len(parts) >= 5 and parts[0] == "0.0.0.0" and parts[1] == "0.0.0.0":
+            gateway, interface = parts[2], parts[3]
+            try:
+                metric = int(parts[4])
+            except ValueError:
+                metric = 9999
+            if gateway.count(".") == 3:
+                candidates.append((interface != routing_ip, metric, gateway))
+    return min(candidates)[2] if candidates else ""
+
+
+def _parse_linux_default_gateway(proc_route: str) -> str:
+    """Đọc gateway mặc định từ /proc/net/route (Destination = 00000000, cờ RTF_GATEWAY)."""
+    for line in proc_route.splitlines()[1:]:
+        fields = line.split()
+        if len(fields) >= 4 and fields[1] == "00000000" and int(fields[3], 16) & 2:
+            return socket.inet_ntoa(int(fields[2], 16).to_bytes(4, "little"))
+    return ""
+
+
+def get_default_gateway(routing_ip: str = "", cache_seconds: float = 30.0) -> str:
+    """Gateway mặc định thật của máy (đọc bảng định tuyến của hệ điều hành). Không xác định được -> ""."""
+    now = time.time()
+    if now - _GATEWAY_CACHE["ts"] < cache_seconds:
+        return _GATEWAY_CACHE["value"]
+    gateway = ""
+    try:
+        if sys.platform == "win32":
+            res = subprocess.run(
+                ["route", "print", "-4", "0.0.0.0"],
+                capture_output=True, text=True, errors="ignore", timeout=3,
+            )
+            gateway = _parse_windows_default_gateway(res.stdout, routing_ip)
+        elif os.path.exists("/proc/net/route"):
+            with open("/proc/net/route", "r", encoding="ascii") as f:
+                gateway = _parse_linux_default_gateway(f.read())
+    except (OSError, subprocess.SubprocessError, ValueError):
+        gateway = ""
+    _GATEWAY_CACHE.update(ts=now, value=gateway)
+    return gateway
+
+
 def get_active_nic_info(default_ip: str = "127.0.0.1", mac_address: str = "") -> Dict[str, Any]:
     """Thu thập thông tin card mạng chính đang định tuyến lưu lượng."""
     routing_ip = default_ip
@@ -105,6 +173,11 @@ def get_active_nic_info(default_ip: str = "127.0.0.1", mac_address: str = "") ->
             for a in addr_list:
                 if getattr(a, "address", "") == routing_ip:
                     nic_name = name
+                    # MAC thật của chính card mạng đang định tuyến
+                    for link in addr_list:
+                        if link.family == psutil.AF_LINK and link.address:
+                            mac_address = link.address.replace("-", ":").upper()
+                            break
                     st = stats.get(name)
                     if st:
                         nic_speed = getattr(st, "speed", 0)
@@ -121,9 +194,9 @@ def get_active_nic_info(default_ip: str = "127.0.0.1", mac_address: str = "") ->
         "name": nic_name,
         "ip": routing_ip,
         "mac": mac_address,
-        "speed_mbps": nic_speed if nic_speed > 0 else 100,
+        "speed_mbps": nic_speed,          # 0 = hệ điều hành không báo tốc độ liên kết
         "type": link_type,
-        "gateway": "192.168.1.1",
+        "gateway": get_default_gateway(routing_ip),
     }
 
 

@@ -139,42 +139,66 @@ def aggregate_etw_samples_to_dicts(
     return proc_speeds, total_p_down, total_p_up
 
 
+def _same_app(proc_name: str, target_name: str) -> bool:
+    """So khớp tên tiến trình CHÍNH XÁC (bỏ đuôi .exe), tránh nhầm chrome.exe với chromedriver.exe."""
+    a = proc_name.lower().strip()
+    b = target_name.lower().strip()
+    if a.endswith(".exe"):
+        a = a[:-4]
+    if b.endswith(".exe"):
+        b = b[:-4]
+    return bool(a) and a == b
+
+
+def _split_total(total: float, weights: List[float]) -> List[float]:
+    """
+    Chia tổng tốc độ đo được bởi PacketShaper cho các tiến trình cùng ứng dụng theo tỉ lệ
+    tốc độ ETW của từng tiến trình -> tổng sau khi chia luôn đúng bằng tốc độ thực tế của ứng dụng.
+    Nếu ETW chưa có số liệu (tổng trọng số = 0): dồn toàn bộ cho tiến trình đầu tiên.
+    """
+    if not weights:
+        return []
+    weight_sum = sum(max(0.0, w) for w in weights)
+    if weight_sum <= 0:
+        return [total] + [0.0] * (len(weights) - 1)
+    return [total * max(0.0, w) / weight_sum for w in weights]
+
+
+def _iter_throttled_targets(shaper_status: Dict[str, Any]):
+    """Trả về (tên ứng dụng, tốc độ xuống, tốc độ lên, chiều) cho từng ứng dụng đang bị bóp băng thông."""
+    throttled_dict = shaper_status.get("throttled_apps") or {}
+    if throttled_dict:
+        for app_k, info in throttled_dict.items():
+            yield (
+                info.get("target_app") or app_k,
+                float(info.get("current_down_kbps", 0.0)),
+                float(info.get("current_up_kbps", 0.0)),
+                info.get("direction", "both"),
+            )
+    elif shaper_status.get("target_app"):
+        yield (
+            shaper_status.get("target_app"),
+            float(shaper_status.get("current_down_kbps", 0.0)),
+            float(shaper_status.get("current_up_kbps", 0.0)),
+            shaper_status.get("direction", "both"),
+        )
+
+
 def sync_shaper_speeds_to_proc_dicts(packet_shaper: Any, proc_speeds: List[Dict[str, Any]]):
     """Đồng bộ tốc độ thực tế từ PacketShaper vào danh sách dict tiến trình của MonitorService."""
     if not packet_shaper or not getattr(packet_shaper, "is_active", False):
         return
 
-    shaper_status = packet_shaper.get_status()
-    throttled_dict = shaper_status.get("throttled_apps", {})
-    if throttled_dict:
-        for app_k, app_info in throttled_dict.items():
-            t_name = (app_info.get("target_app") or app_k).lower()
-            t_base = t_name.replace(".exe", "").strip()
-            s_down = app_info.get("current_down_kbps", 0.0)
-            s_up = app_info.get("current_up_kbps", 0.0)
-            s_dir = app_info.get("direction", "both")
-
-            for p in proc_speeds:
-                p_name = p.get("name", "").lower()
-                if p_name == t_name or p_name.replace(".exe", "") == t_base or (t_base and t_base in p_name):
-                    if s_dir in ("download", "both"):
-                        p["down_kb"] = s_down
-                    if s_dir in ("upload", "both"):
-                        p["up_kb"] = s_up
-    else:
-        target_app = (shaper_status.get("target_app") or "").lower()
-        target_base = target_app.replace(".exe", "").strip()
-        shaper_down = shaper_status.get("current_down_kbps", 0.0)
-        shaper_up = shaper_status.get("current_up_kbps", 0.0)
-        shaper_dir = shaper_status.get("direction", "both")
-
-        for p in proc_speeds:
-            p_name = p.get("name", "").lower()
-            if p_name == target_app or p_name.replace(".exe", "") == target_base or (target_base and target_base in p_name):
-                if shaper_dir in ("download", "both"):
-                    p["down_kb"] = shaper_down
-                if shaper_dir in ("upload", "both"):
-                    p["up_kb"] = shaper_up
+    for target, s_down, s_up, s_dir in _iter_throttled_targets(packet_shaper.get_status()):
+        matches = [p for p in proc_speeds if _same_app(p.get("name", ""), target)]
+        if not matches:
+            continue
+        if s_dir in ("download", "both"):
+            for p, v in zip(matches, _split_total(s_down, [p.get("down_kb", 0.0) for p in matches])):
+                p["down_kb"] = v
+        if s_dir in ("upload", "both"):
+            for p, v in zip(matches, _split_total(s_up, [p.get("up_kb", 0.0) for p in matches])):
+                p["up_kb"] = v
 
 
 def sync_shaper_speeds_to_metric_list(packet_shaper: Any, top_procs: List[ProcessMetricData]):
@@ -187,27 +211,18 @@ def sync_shaper_speeds_to_metric_list(packet_shaper: Any, top_procs: List[Proces
         throttled_dict = shaper_status.get("throttled_apps", {})
         for app_k, app_info in throttled_dict.items():
             t_raw = app_info.get("target_app") or app_k
-            t_name = t_raw.lower()
-            t_base = t_name.replace(".exe", "").strip()
             s_down = round(float(app_info.get("current_down_kbps", 0.0)), 2)
             s_up = round(float(app_info.get("current_up_kbps", 0.0)), 2)
             s_dir = app_info.get("direction", "both")
 
-            matched = False
-            for p in top_procs:
-                p_name = p.name.lower()
-                if p_name == t_name or p_name.replace(".exe", "") == t_base:
-                    if not matched:
-                        if s_dir in ("download", "both"):
-                            p.down_kbps = s_down
-                        if s_dir in ("upload", "both"):
-                            p.up_kbps = s_up
-                        matched = True
-                    else:
-                        if s_dir in ("download", "both"):
-                            p.down_kbps = 0.0
-                        if s_dir in ("upload", "both"):
-                            p.up_kbps = 0.0
+            matches = [p for p in top_procs if _same_app(p.name, t_raw)]
+            matched = bool(matches)
+            if s_dir in ("download", "both"):
+                for p, v in zip(matches, _split_total(s_down, [p.down_kbps for p in matches])):
+                    p.down_kbps = round(v, 2)
+            if s_dir in ("upload", "both"):
+                for p, v in zip(matches, _split_total(s_up, [p.up_kbps for p in matches])):
+                    p.up_kbps = round(v, 2)
             if not matched:
                 top_procs.append(
                     ProcessMetricData(

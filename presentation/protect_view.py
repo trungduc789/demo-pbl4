@@ -1,33 +1,20 @@
 """
-Giao diện GlassWire Protect (Tường lửa & Điều tiết Băng thông Kernel):
-Thiết kế chuẩn xác 100% theo giao diện GlassWire Protect (Firewall):
-- Thanh công cụ trên:
-  + Công tắc gạt Firewall [ OFF / ON ]
-  + Danh mục cấu hình Firewall Profile [ Create New Profile ▾ ]
-  + Chế độ tường lửa Firewall Mode [ 🛡️ Click To Block ▾ / Click To Throttle ]
-  + Ô tìm kiếm Search 🔍
-  + Nút Filter ≡
-- Bảng danh sách Active Apps:
-  + Cột Checkbox
-  + Cột App (Icon chính thức của file .EXE + Tên tiến trình)
-  + Cột In Connections: Nút Pill [ Allowed ] xanh lá / [ Blocked / Throttled ] đỏ cam
-  + Cột Out Connections: Nút Pill [ Allowed ] xanh lá / [ Blocked / Throttled ] đỏ cam
-  + Cột Version
-  + Cột Hosts (IP kết nối thực tế kèm cờ/quốc gia)
-  + Cột VirusTotal (0/71 an toàn)
-  + Cột Tốc độ Tải xuống ↓
-  + Cột Tốc độ Tải lên ↑
-  + Cột Tổng lưu lượng Traffic
+Giao diện Protect (Tường lửa & Điều tiết Băng thông Kernel):
+- Thanh công cụ trên: công tắc Firewall, Profile, chế độ (Click To Block / Click To Throttle), ô tìm kiếm, Bộ lọc.
+- Thanh chọn máy con mục tiêu (chỉ hiện ở chế độ Admin).
+- Bảng Active Apps: Tên ứng dụng, In / Out Connections (nút trạng thái Allowed / Blocked / Throttled),
+  PID, Nguồn luật (Admin / Cục bộ), Mức trần QoS, Tải xuống, Tải lên, Tổng lưu lượng.
+- Phong cách phẳng, chỉ dùng chữ và màu trạng thái, không dùng icon hay emoji trang trí.
 - Tích hợp trực tiếp với WinDivert Kernel Packet Shaper của đồ án.
 """
 
-from typing import Dict, List, Optional, Set, Any, Callable
+from typing import Dict, List, Optional, Set, Any
 from PyQt6 import QtWidgets, QtCore, QtGui
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QLineEdit, QComboBox, QTableWidget, QTableWidgetItem,
     QHeaderView, QFrame, QCheckBox, QAbstractItemView,
-    QMenu, QInputDialog, QMessageBox
+    QMenu, QInputDialog
 )
 from application.data_source import (
     DashboardDataSource,
@@ -35,9 +22,7 @@ from application.data_source import (
     create_data_source,
 )
 from application.traffic_analytics import format_bytes
-from presentation.glasswire_icons import (
-    get_protect_icon, get_filter_icon, get_firewall_shield_icon
-)
+from presentation import ui_theme as ui
 from presentation.widgets.protect_widgets import (
     FirewallSwitchButton,
     ConnectionPillButton,
@@ -79,6 +64,7 @@ class GlassWireProtectView(QWidget):
         self._app_row_map: Dict[str, int] = {}
         self._row_pills: Dict[str, Dict[str, ConnectionPillButton]] = {}
         self._known_device_snapshot: List[tuple] = []
+        self._remote_policy_snapshot: Optional[tuple] = None
 
         self._init_ui()
 
@@ -114,7 +100,6 @@ class GlassWireProtectView(QWidget):
         Xác định trạng thái kế tiếp khi click vào nút Pill dựa trên chế độ Firewall Mode:
         - Click To Block: Chuyển trực tiếp Allowed <-> Blocked (không bật nhầm popup Throttle).
         - Click To Throttle: Chuyển trực tiếp Allowed <-> Throttled.
-        - Block All: Chuyển trực tiếp Allowed <-> Blocked.
         """
         if self.firewall_mode == "Click To Throttle":
             return "throttled" if current_status == "allowed" else "allowed"
@@ -148,25 +133,10 @@ class GlassWireProtectView(QWidget):
         if device_uuid:
             dev_state = self.fleet_service.get_device_state(device_uuid) if self.fleet_service else None
 
-            # Đồng bộ lại chính sách đã áp dụng trên máy này
-            if dev_state and dev_state.applied_policies:
-                for app_k, pol in dev_state.applied_policies.items():
-                    if pol.get("status") == "FAILED":
-                        continue
-                    act = pol.get("action")
-                    # Khớp lại tên hiển thị nếu đã có trong bảng
-                    matched_name = app_k
-                    for existing_name in self._row_app_order:
-                        if existing_name.lower() == app_k.lower():
-                            matched_name = existing_name
-                            break
-                    if act == "BLOCK_APP":
-                        self.app_policies[matched_name] = {"in": "blocked", "out": "blocked"}
-                        self._effective_status_history[matched_name] = "blocked"
-                    elif act == "THROTTLE_SET":
-                        lim = pol.get("limit_kbps", 100.0)
-                        self.app_policies[matched_name] = {"in": "throttled", "out": "throttled", "limit_kbps": lim}
-                        self._effective_status_history[matched_name] = "throttled"
+            # Đồng bộ lại chính sách đã áp dụng trên máy này (cả lệnh Admin lẫn lệnh máy con tự đặt)
+            applied = dict(dev_state.applied_policies) if dev_state and dev_state.applied_policies else {}
+            self._remote_policy_snapshot = self._policy_snapshot(applied)
+            self._apply_remote_policies(applied)
 
             # Đảm bảo combobox hiển thị đúng máy con đang chọn
             self.refresh_fleet_devices_dropdown()
@@ -178,9 +148,69 @@ class GlassWireProtectView(QWidget):
 
         self._sync_all_pills_from_policies()
 
+    @staticmethod
+    def _policy_snapshot(applied: Dict[str, Dict]) -> tuple:
+        return tuple(sorted(
+            (k, p.get("action"), float(p.get("limit_kbps", 0.0)), p.get("source", "ADMIN"), p.get("status"))
+            for k, p in applied.items()
+        ))
+
+    def _apply_remote_policies(self, applied: Dict[str, Dict]):
+        """Áp trạng thái chính sách thực tế của máy con (do Server đồng bộ qua TELEMETRY) lên bảng Protect."""
+        matched: Set[str] = set()
+        for app_k, pol in applied.items():
+            if pol.get("status") == "FAILED":
+                continue
+            act = pol.get("action")
+            display = pol.get("app") or app_k
+            matched_name = display
+            for existing_name in list(self._row_app_order) + list(self.app_policies.keys()):
+                if existing_name.lower() == app_k.lower():
+                    matched_name = existing_name
+                    break
+            source = "LOCAL" if pol.get("source") == "LOCAL" else "ADMIN"
+            if act == "BLOCK_APP":
+                self.app_policies[matched_name] = {"in": "blocked", "out": "blocked", "source": source,
+                                                   "locked_by_admin": source == "ADMIN"}
+                self._effective_status_history[matched_name] = "blocked"
+            elif act == "THROTTLE_SET":
+                lim = pol.get("limit_kbps", 100.0)
+                self.app_policies[matched_name] = {"in": "throttled", "out": "throttled", "limit_kbps": lim,
+                                                   "source": source, "locked_by_admin": source == "ADMIN"}
+                self._effective_status_history[matched_name] = "throttled"
+            else:
+                continue
+            matched.add(matched_name.lower())
+
+        # Ứng dụng không còn chính sách trên máy con -> trở về Allowed
+        for name, pol in self.app_policies.items():
+            if name.lower() in matched:
+                continue
+            if pol.get("in", "allowed") != "allowed" or pol.get("out", "allowed") != "allowed":
+                pol["in"] = "allowed"
+                pol["out"] = "allowed"
+                pol["source"] = ""
+                pol["locked_by_admin"] = False
+                self._effective_status_history[name] = "allowed"
+
+    def sync_remote_policies(self):
+        """Gọi định kỳ ở chế độ Admin: cập nhật bảng khi chính sách thực tế trên máy con thay đổi."""
+        if not self.remote_device_uuid or not self.fleet_service:
+            return
+        dev_state = self.fleet_service.get_device_state(self.remote_device_uuid)
+        applied = dict(dev_state.applied_policies) if dev_state and dev_state.applied_policies else {}
+        snapshot = self._policy_snapshot(applied)
+        if snapshot == self._remote_policy_snapshot:
+            return
+        self._remote_policy_snapshot = snapshot
+        self._apply_remote_policies(applied)
+        self._sync_all_pills_from_policies()
+        if self._status_filter_mode != "all":
+            self._apply_all_rows_visibility()
+
     def _init_ui(self):
         main_layout = QVBoxLayout(self)
-        main_layout.setContentsMargins(18, 14, 18, 14)
+        main_layout.setContentsMargins(20, 16, 20, 16)
         main_layout.setSpacing(12)
 
         # ---------------------------------------------------------------------
@@ -192,45 +222,18 @@ class GlassWireProtectView(QWidget):
 
         # Khối Công tắc Firewall
         lbl_fw = QLabel("Firewall")
-        lbl_fw.setStyleSheet("font-size: 12px; font-weight: bold; color: #475569; border: none; background: transparent;")
+        lbl_fw.setStyleSheet(ui.field_label())
         tb_layout.addWidget(lbl_fw)
 
         self.btn_fw_switch = FirewallSwitchButton()
         self.btn_fw_switch.state_changed.connect(self._on_firewall_toggled)
         tb_layout.addWidget(self.btn_fw_switch)
 
-        # Dropdown Profile
-        self.combo_profile = QComboBox()
-        self.combo_profile.addItems(["Default Profile", "Work Profile", "Gaming Profile"])
-        self.combo_profile.setFixedHeight(30)
-        self.combo_profile.setStyleSheet("""
-            QComboBox {
-                font-size: 11px;
-                font-weight: 600;
-                padding: 2px 10px;
-                border: 1px solid #CBD5E1;
-                border-radius: 6px;
-                background-color: #FFFFFF;
-                color: #334155;
-            }
-        """)
-        tb_layout.addWidget(self.combo_profile)
-
-        # Dropdown Mode
+        # Chế độ khi bấm vào nút trạng thái của một ứng dụng
         self.combo_mode = QComboBox()
-        self.combo_mode.addItems(["🛡️ Click To Block", "⚡ Click To Throttle (QoS)", "🚫 Block All Traffic"])
-        self.combo_mode.setFixedHeight(30)
-        self.combo_mode.setStyleSheet("""
-            QComboBox {
-                font-size: 11px;
-                font-weight: 600;
-                padding: 2px 10px;
-                border: 1px solid #CBD5E1;
-                border-radius: 6px;
-                background-color: #FFFFFF;
-                color: #334155;
-            }
-        """)
+        self.combo_mode.addItems(["Click To Block", "Click To Throttle (QoS)"])
+        self.combo_mode.setFixedHeight(ui.CONTROL_HEIGHT)
+        self.combo_mode.setStyleSheet(ui.combo_box(min_width=150))
         self.combo_mode.currentIndexChanged.connect(self._on_mode_changed)
         tb_layout.addWidget(self.combo_mode)
 
@@ -238,46 +241,19 @@ class GlassWireProtectView(QWidget):
 
         # Ô tìm kiếm tiến trình
         self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText("🔍 Search active apps...")
+        self.search_input.setPlaceholderText("Tìm ứng dụng...")
         self.search_input.setClearButtonEnabled(True)
-        self.search_input.setFixedWidth(200)
-        self.search_input.setFixedHeight(30)
-        self.search_input.setStyleSheet("""
-            QLineEdit {
-                background-color: #FFFFFF;
-                border: 1px solid #CBD5E1;
-                border-radius: 15px;
-                padding: 4px 12px;
-                font-size: 11px;
-                color: #1E293B;
-            }
-            QLineEdit:focus {
-                border-color: #2563EB;
-            }
-        """)
+        self.search_input.setFixedWidth(220)
+        self.search_input.setFixedHeight(ui.CONTROL_HEIGHT)
+        self.search_input.setStyleSheet(ui.line_edit())
         self.search_input.textChanged.connect(self._filter_table)
         tb_layout.addWidget(self.search_input)
 
         # Nút Filter
-        self.btn_filter = QPushButton(" Filter")
-        self.btn_filter.setIcon(get_filter_icon())
-        self.btn_filter.setFixedHeight(30)
+        self.btn_filter = QPushButton("Bộ lọc")
+        self.btn_filter.setFixedHeight(ui.CONTROL_HEIGHT)
         self.btn_filter.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-        self.btn_filter.setStyleSheet("""
-            QPushButton {
-                background-color: #FFFFFF;
-                border: 1px solid #CBD5E1;
-                border-radius: 6px;
-                padding: 4px 12px;
-                font-size: 11px;
-                font-weight: 600;
-                color: #475569;
-            }
-            QPushButton:hover {
-                background-color: #F8FAFC;
-                color: #0F172A;
-            }
-        """)
+        self.btn_filter.setStyleSheet(ui.button_secondary())
         self.btn_filter.clicked.connect(self._show_filter_menu)
         tb_layout.addWidget(self.btn_filter)
 
@@ -286,56 +262,27 @@ class GlassWireProtectView(QWidget):
         # ---------------------------------------------------------------------
         # 1.5. THANH CHỌN MÁY CON CHO CHẾ ĐỘ QUẢN TRỊ ADMIN (FLEET DEVICE SELECTOR)
         # ---------------------------------------------------------------------
-        self.device_selector_widget = QWidget()
-        self.device_selector_widget.setStyleSheet("background: transparent; border: none;")
+        self.device_selector_widget = QFrame()
+        self.device_selector_widget.setObjectName("deviceSelectorBar")
+        self.device_selector_widget.setStyleSheet(ui.card("deviceSelectorBar", background=ui.SUBTLE))
         dsw_layout = QHBoxLayout(self.device_selector_widget)
-        dsw_layout.setContentsMargins(0, 0, 0, 0)
-        dsw_layout.setSpacing(10)
+        dsw_layout.setContentsMargins(14, 8, 10, 8)
+        dsw_layout.setSpacing(12)
 
-        lbl_target = QLabel("🎯 Máy con mục tiêu:")
-        lbl_target.setStyleSheet("font-size: 12px; font-weight: bold; color: #1E40AF; border: none; background: transparent;")
+        lbl_target = QLabel("Máy con mục tiêu")
+        lbl_target.setStyleSheet(ui.field_label())
         dsw_layout.addWidget(lbl_target)
 
         self.combo_target_device = QComboBox()
-        self.combo_target_device.setFixedHeight(30)
-        self.combo_target_device.setStyleSheet("""
-            QComboBox {
-                font-size: 12px;
-                font-weight: 600;
-                padding: 2px 10px;
-                border: 1px solid #93C5FD;
-                border-radius: 6px;
-                background-color: #FFFFFF;
-                color: #1E3A8A;
-                min-width: 280px;
-            }
-            QComboBox QAbstractItemView {
-                background-color: #FFFFFF;
-                color: #1E293B;
-                selection-background-color: #DBEAFE;
-                selection-color: #1E3A8A;
-                border: 1px solid #93C5FD;
-                padding: 4px;
-            }
-        """)
+        self.combo_target_device.setFixedHeight(ui.CONTROL_HEIGHT)
+        self.combo_target_device.setStyleSheet(ui.combo_box(min_width=280))
         self.combo_target_device.currentIndexChanged.connect(self._on_device_combo_changed)
         dsw_layout.addWidget(self.combo_target_device, stretch=1)
 
-        self.btn_refresh_devices = QPushButton("🔄 Quét lại danh sách máy")
-        self.btn_refresh_devices.setFixedHeight(28)
+        self.btn_refresh_devices = QPushButton("Quét lại danh sách")
+        self.btn_refresh_devices.setFixedHeight(ui.CONTROL_HEIGHT)
         self.btn_refresh_devices.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-        self.btn_refresh_devices.setStyleSheet("""
-            QPushButton {
-                background-color: #DBEAFE;
-                color: #1E40AF;
-                font-size: 11px;
-                font-weight: bold;
-                border-radius: 5px;
-                padding: 2px 12px;
-                border: none;
-            }
-            QPushButton:hover { background-color: #BFDBFE; }
-        """)
+        self.btn_refresh_devices.setStyleSheet(ui.button_secondary())
         self.btn_refresh_devices.clicked.connect(self.refresh_fleet_devices_dropdown)
         dsw_layout.addWidget(self.btn_refresh_devices)
 
@@ -346,56 +293,31 @@ class GlassWireProtectView(QWidget):
         # 2. TIÊU ĐỀ NHÓM ACTIVE APPS
         # ---------------------------------------------------------------------
         group_bar = QHBoxLayout()
-        group_bar.setContentsMargins(4, 0, 4, 0)
+        group_bar.setContentsMargins(2, 4, 0, 0)
+        group_bar.setSpacing(8)
 
-        self.lbl_active_header = QLabel("⌵ Active Apps")
-        self.lbl_active_header.setStyleSheet("font-size: 13px; font-weight: bold; color: #1E293B;")
+        self.lbl_active_header = QLabel("Active Apps")
+        self.lbl_active_header.setStyleSheet(ui.section_title())
         group_bar.addWidget(self.lbl_active_header)
 
         self.lbl_app_count = QLabel("(0 running)")
-        self.lbl_app_count.setStyleSheet("font-size: 12px; color: #64748B; font-weight: 500;")
+        self.lbl_app_count.setStyleSheet(f"font-size: 12px; color: {ui.MUTED}; font-weight: 600; background: transparent;")
         group_bar.addWidget(self.lbl_app_count)
         group_bar.addStretch()
 
         # Nút chặn ứng dụng theo tên tùy chọn
-        btn_block_custom = QPushButton("➕ Chặn Theo Tên (.exe)")
-        btn_block_custom.setFixedHeight(24)
+        btn_block_custom = QPushButton("Chặn theo tên (.exe)")
+        btn_block_custom.setFixedHeight(ui.CONTROL_HEIGHT)
         btn_block_custom.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-        btn_block_custom.setStyleSheet("""
-            QPushButton {
-                background-color: #FEF2F2;
-                color: #DC2626;
-                font-size: 11px;
-                font-weight: 600;
-                border: 1px solid #FECACA;
-                border-radius: 4px;
-                padding: 2px 10px;
-            }
-            QPushButton:hover {
-                background-color: #FEE2E2;
-            }
-        """)
+        btn_block_custom.setStyleSheet(ui.button_danger_outline())
         btn_block_custom.clicked.connect(self._prompt_block_custom_app)
         group_bar.addWidget(btn_block_custom)
 
         # Nút bỏ chặn tất cả
-        btn_unblock_all = QPushButton("Cho Phép Tất Cả")
-        btn_unblock_all.setFixedHeight(24)
+        btn_unblock_all = QPushButton("Cho phép tất cả")
+        btn_unblock_all.setFixedHeight(ui.CONTROL_HEIGHT)
         btn_unblock_all.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-        btn_unblock_all.setStyleSheet("""
-            QPushButton {
-                background-color: #EFF6FF;
-                color: #2563EB;
-                font-size: 11px;
-                font-weight: 600;
-                border: 1px solid #BFDBFE;
-                border-radius: 4px;
-                padding: 2px 10px;
-            }
-            QPushButton:hover {
-                background-color: #DBEAFE;
-            }
-        """)
+        btn_unblock_all.setStyleSheet(ui.button_secondary())
         btn_unblock_all.clicked.connect(self.unblock_all_apps)
         group_bar.addWidget(btn_unblock_all)
 
@@ -407,8 +329,8 @@ class GlassWireProtectView(QWidget):
         self.table = QTableWidget()
         self.table.setColumnCount(10)
         self.table.setHorizontalHeaderLabels([
-            "", "App", "In Connections", "Out Connections",
-            "PID", "Nguồn Luật", "Mức Trần QoS", "↓", "↑", "Traffic"
+            "", "Ứng dụng", "In Connections", "Out Connections",
+            "PID", "Nguồn luật", "Mức trần QoS", "Tải xuống", "Tải lên", "Tổng"
         ])
 
         header = self.table.horizontalHeader()
@@ -425,10 +347,12 @@ class GlassWireProtectView(QWidget):
 
         # Cố định độ rộng các cột để bảng không bị co giật ngang khi số liệu nhảy
         self.table.setColumnWidth(0, 36)
+        # Cột checkbox không gắn chức năng nào -> ẩn đi cho bảng gọn hơn
+        self.table.setColumnHidden(0, True)
         self.table.setColumnWidth(2, 115)
         self.table.setColumnWidth(3, 115)
         self.table.setColumnWidth(4, 70)
-        self.table.setColumnWidth(5, 110)
+        self.table.setColumnWidth(5, 100)
         self.table.setColumnWidth(6, 115)
         self.table.setColumnWidth(7, 90)
         self.table.setColumnWidth(8, 90)
@@ -440,26 +364,17 @@ class GlassWireProtectView(QWidget):
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.table.setStyleSheet("""
-            QTableWidget {
-                background-color: #FFFFFF;
-                border: 1px solid #F1F5F9;
-                border-radius: 8px;
-            }
-            QHeaderView::section {
-                background-color: #FAFAFA;
-                color: #64748B;
-                font-size: 11px;
-                font-weight: 600;
-                border: none;
-                border-bottom: 1px solid #E2E8F0;
-                padding: 6px 8px;
-            }
-            QTableWidget::item {
-                border-bottom: 1px solid #F8FAFC;
-                padding: 4px 6px;
-            }
-        """)
+        self.table.setStyleSheet(ui.table())
+        self.table.horizontalHeader().setDefaultAlignment(
+            QtCore.Qt.AlignmentFlag.AlignCenter | QtCore.Qt.AlignmentFlag.AlignVCenter
+        )
+        self.table.horizontalHeader().setHighlightSections(False)
+        _left = QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter
+        _right = QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter
+        for col, align in ((1, _left), (7, _right), (8, _right), (9, _right)):
+            head_item = self.table.horizontalHeaderItem(col)
+            if head_item:
+                head_item.setTextAlignment(align)
 
         main_layout.addWidget(self.table, stretch=1)
 
@@ -473,28 +388,28 @@ class GlassWireProtectView(QWidget):
         )
 
     def _on_mode_changed(self, idx: int):
-        modes = ["Click To Block", "Click To Throttle", "Block All"]
+        modes = ["Click To Block", "Click To Throttle"]
         self.firewall_mode = modes[min(idx, len(modes) - 1)]
 
     def _show_filter_menu(self):
         """Hiển thị menu lọc trạng thái ứng dụng."""
         menu = QMenu(self)
-        act_all = menu.addAction("📋 Tất cả ứng dụng")
-        act_blocked = menu.addAction("🚫 Đang bị Chặn / Giới hạn (Blocked / Throttled)")
-        act_allowed = menu.addAction("✅ Đang Cho phép (Allowed)")
+        act_all = menu.addAction("Tất cả ứng dụng")
+        act_blocked = menu.addAction("Đang bị chặn / giới hạn")
+        act_allowed = menu.addAction("Đang cho phép")
 
         chosen = menu.exec(self.btn_filter.mapToGlobal(QtCore.QPoint(0, self.btn_filter.height())))
         if not chosen:
             return
         if chosen == act_all:
             self._status_filter_mode = "all"
-            self.btn_filter.setText(" Filter")
+            self.btn_filter.setText("Bộ lọc")
         elif chosen == act_blocked:
             self._status_filter_mode = "blocked_or_throttled"
-            self.btn_filter.setText(" Filter: Chặn/QoS")
+            self.btn_filter.setText("Bộ lọc: Chặn / QoS")
         elif chosen == act_allowed:
             self._status_filter_mode = "allowed"
-            self.btn_filter.setText(" Filter: Allowed")
+            self.btn_filter.setText("Bộ lọc: Cho phép")
         self._apply_all_rows_visibility()
 
     def _should_hide_row(self, app_name: str) -> bool:
@@ -574,19 +489,21 @@ class GlassWireProtectView(QWidget):
         pol = self.app_policies.get(app_name, {"in": "allowed", "out": "allowed"})
         eff = self._get_effective_status(pol.get("in", "allowed"), pol.get("out", "allowed"))
         if eff == "allowed":
-            return "—", "#94A3B8", "Không giới hạn", "#059669"
+            return "—", ui.FAINT, "—", ui.FAINT
 
-        if self.remote_device_uuid:
-            src_text, src_color = "🔒 Admin Server", "#DC2626"
+        if self.remote_device_uuid and pol.get("source") == "LOCAL":
+            src_text, src_color = "Máy con", ui.TEXT_2
+        elif self.remote_device_uuid:
+            src_text, src_color = "Admin", ui.TEXT
         elif pol.get("locked_by_admin") or pol.get("source") == "ADMIN":
-            src_text, src_color = "🔒 Admin Server", "#DC2626"
+            src_text, src_color = "Admin", ui.TEXT
         else:
-            src_text, src_color = "🔓 Cục Bộ", "#2563EB"
+            src_text, src_color = "Cục bộ", ui.TEXT_2
 
         if eff == "blocked":
-            return src_text, src_color, "🚫 Chặn (0 KB/s)", "#DC2626"
+            return src_text, src_color, "Chặn", ui.DANGER
         lim = float(pol.get("limit_kbps", self.default_throttle_kbps))
-        return src_text, src_color, f"⚡ {lim:,.0f} KB/s", "#D97706"
+        return src_text, src_color, f"{lim:,.0f} KB/s", ui.WARNING
 
     def _update_row_policy_columns(self, row: int, app_name: str, pid: Optional[int] = None):
         """Cập nhật cột PID (4), Nguồn Luật (5), và Mức Trần QoS (6) theo thời gian thực."""
@@ -644,13 +561,15 @@ class GlassWireProtectView(QWidget):
         chk.setStyleSheet("margin-left: 8px;")
         self.table.setCellWidget(row, 0, chk)
 
-        # Cột 1: App icon + name
+        # Cột 1: Icon ứng dụng + tên
         item_name = QTableWidgetItem(f"  {name}")
-        item_name.setFont(QtGui.QFont("Segoe UI", 9, QtGui.QFont.Weight.Bold))
-        item_name.setForeground(QtGui.QBrush(QtGui.QColor("#1E293B")))
+        item_name.setFont(QtGui.QFont(ui.FONT_FAMILY, 9, QtGui.QFont.Weight.DemiBold))
+        item_name.setForeground(QtGui.QBrush(QtGui.QColor(ui.TEXT)))
         if self.icon_manager:
             icon = self.icon_manager.get_icon(exe_path, name)
             item_name.setIcon(icon)
+        if exe_path:
+            item_name.setToolTip(exe_path)
         self.table.setItem(row, 1, item_name)
 
         # Cột 2 & 3: In Connections & Out Connections (Tạo 1 lần duy nhất, không bao giờ xóa khi update)
@@ -687,7 +606,7 @@ class GlassWireProtectView(QWidget):
         pid_str = str(pid) if pid > 0 else "—"
         item_pid = QTableWidgetItem(pid_str)
         item_pid.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-        item_pid.setForeground(QtGui.QBrush(QtGui.QColor("#64748B")))
+        item_pid.setForeground(QtGui.QBrush(QtGui.QColor(ui.MUTED)))
         self.table.setItem(row, 4, item_pid)
 
         src_text, src_color, qos_text, qos_color = self._format_policy_columns(name)
@@ -696,35 +615,35 @@ class GlassWireProtectView(QWidget):
         item_src = QTableWidgetItem(src_text)
         item_src.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
         item_src.setForeground(QtGui.QBrush(QtGui.QColor(src_color)))
-        item_src.setFont(QtGui.QFont("Segoe UI", 9, QtGui.QFont.Weight.Bold))
+        item_src.setFont(QtGui.QFont(ui.FONT_FAMILY, 9, QtGui.QFont.Weight.DemiBold))
         self.table.setItem(row, 5, item_src)
 
         # Cột 6: Mức Trần QoS thực tế
         item_qos = QTableWidgetItem(qos_text)
         item_qos.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
         item_qos.setForeground(QtGui.QBrush(QtGui.QColor(qos_color)))
-        item_qos.setFont(QtGui.QFont("Segoe UI", 9, QtGui.QFont.Weight.Bold))
+        item_qos.setFont(QtGui.QFont(ui.FONT_FAMILY, 9, QtGui.QFont.Weight.DemiBold))
         self.table.setItem(row, 6, item_qos)
 
         # Cột 7: Download Speed
         down_str = f"{down_kb:,.1f} KB/s" if down_kb >= 1.0 else f"{down_kb * 1024:,.0f} B/s"
         item_down = QTableWidgetItem(down_str)
         item_down.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter)
-        item_down.setForeground(QtGui.QBrush(QtGui.QColor("#D97706")))
+        item_down.setForeground(QtGui.QBrush(QtGui.QColor(self._speed_color(down_kb))))
         self.table.setItem(row, 7, item_down)
 
         # Cột 8: Upload Speed
         up_str = f"{up_kb:,.1f} KB/s" if up_kb >= 1.0 else f"{up_kb * 1024:,.0f} B/s"
         item_up = QTableWidgetItem(up_str)
         item_up.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter)
-        item_up.setForeground(QtGui.QBrush(QtGui.QColor("#EA580C")))
+        item_up.setForeground(QtGui.QBrush(QtGui.QColor(self._speed_color(up_kb))))
         self.table.setItem(row, 8, item_up)
 
         # Cột 9: Total Traffic
         traffic_str = self._format_bytes(total_b)
         item_traffic = QTableWidgetItem(traffic_str)
         item_traffic.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter)
-        item_traffic.setForeground(QtGui.QBrush(QtGui.QColor("#1E293B")))
+        item_traffic.setForeground(QtGui.QBrush(QtGui.QColor(ui.TEXT_2)))
         self.table.setItem(row, 9, item_traffic)
 
         # Áp dụng ngay trạng thái ẩn/hiện nếu người dùng đang tìm kiếm
@@ -742,11 +661,13 @@ class GlassWireProtectView(QWidget):
         item_down = self.table.item(row, 7)
         if item_down and item_down.text() != down_str:
             item_down.setText(down_str)
+            item_down.setForeground(QtGui.QBrush(QtGui.QColor(self._speed_color(down_kb))))
 
         up_str = f"{up_kb:,.1f} KB/s" if up_kb >= 1.0 else f"{up_kb * 1024:,.0f} B/s"
         item_up = self.table.item(row, 8)
         if item_up and item_up.text() != up_str:
             item_up.setText(up_str)
+            item_up.setForeground(QtGui.QBrush(QtGui.QColor(self._speed_color(up_kb))))
 
         traffic_str = self._format_bytes(total_b)
         item_traffic = self.table.item(row, 9)
@@ -860,7 +781,7 @@ class GlassWireProtectView(QWidget):
             self._sync_all_pills_from_policies()
             QtWidgets.QMessageBox.warning(
                 self,
-                "Khóa Bởi Admin Server (🔒)",
+                "Khóa bởi Admin Server",
                 f"Ứng dụng '{app_name}' đang chịu sự kiểm soát bắt buộc từ Admin Server.\n"
                 "Máy con không được phép tự ý gỡ bỏ hoặc thay đổi chính sách của Quản trị viên!"
             )
@@ -997,8 +918,8 @@ class GlassWireProtectView(QWidget):
 
             selected_idx = 0
             for uid, hostname, ip, status in snapshot:
-                badge = "🟢" if status == "online" else "⚪"
-                label = f"{badge}  {hostname}  ({ip})  [{uid[:8]}...]"
+                state_txt = "Online" if status == "online" else "Offline"
+                label = f"{hostname}   ·   {ip}   ·   {state_txt}"
                 self.combo_target_device.addItem(label, uid)
                 if uid and uid == self.remote_device_uuid:
                     selected_idx = self.combo_target_device.count() - 1
@@ -1054,7 +975,7 @@ class GlassWireProtectView(QWidget):
         if not self.remote_device_uuid and self.agent_service and self.agent_service.is_locked_by_admin(app_name):
             QtWidgets.QMessageBox.warning(
                 self,
-                "Khóa Bởi Admin Server (🔒)",
+                "Khóa bởi Admin Server",
                 f"Ứng dụng '{app_name}' đang chịu sự kiểm soát bắt buộc từ Admin Server.\n"
                 "Máy con không được phép tự ý ghi đè chính sách của Quản trị viên!"
             )
@@ -1105,3 +1026,8 @@ class GlassWireProtectView(QWidget):
 
     def _format_bytes(self, num_bytes: float) -> str:
         return format_bytes(num_bytes)
+
+    @staticmethod
+    def _speed_color(speed_kb: float) -> str:
+        """Tốc độ đang có lưu lượng dùng chữ đậm; tốc độ bằng 0 dùng màu mờ để bảng dễ đọc."""
+        return ui.TEXT if speed_kb * 1024.0 >= 1.0 else ui.FAINT

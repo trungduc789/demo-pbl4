@@ -18,7 +18,7 @@ class FirewallSwitchButton(QPushButton):
         super().__init__(parent)
         self.setCheckable(True)
         self.setChecked(True)
-        self.setFixedSize(58, 28)
+        self.setFixedSize(52, 26)
         self.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         self._update_appearance()
         self.toggled.connect(self._on_toggled)
@@ -32,27 +32,27 @@ class FirewallSwitchButton(QPushButton):
             self.setText("ON")
             self.setStyleSheet("""
                 QPushButton {
-                    background-color: #10B981;
+                    background-color: #16A34A;
                     color: #FFFFFF;
                     font-size: 11px;
                     font-weight: bold;
-                    border-radius: 14px;
+                    border-radius: 13px;
                     border: none;
                     text-align: center;
                 }
                 QPushButton:hover {
-                    background-color: #059669;
+                    background-color: #15803D;
                 }
             """)
         else:
             self.setText("OFF")
             self.setStyleSheet("""
                 QPushButton {
-                    background-color: #94A3B8;
+                    background-color: #CBD5E1;
                     color: #FFFFFF;
                     font-size: 11px;
                     font-weight: bold;
-                    border-radius: 14px;
+                    border-radius: 13px;
                     border: none;
                     text-align: center;
                 }
@@ -105,9 +105,9 @@ class ConnectionPillButton(QPushButton):
     def _show_context_menu(self, pos: QtCore.QPoint):
         """Menu chuột phải cho phép chọn nhanh Allowed / Blocked / Throttled."""
         menu = QMenu(self)
-        act_allow = menu.addAction("✅ Allowed (Cho phép)")
-        act_block = menu.addAction("🚫 Blocked (Chặn kết nối)")
-        act_throttle = menu.addAction("⚡ Throttled (Giới hạn QoS)")
+        act_allow = menu.addAction("Allowed — cho phép")
+        act_block = menu.addAction("Blocked — chặn kết nối")
+        act_throttle = menu.addAction("Throttled — giới hạn QoS")
         chosen = menu.exec(self.mapToGlobal(pos))
         if not chosen:
             return
@@ -123,52 +123,27 @@ class ConnectionPillButton(QPushButton):
             direction = self.direction
             QtCore.QTimer.singleShot(0, lambda: self.status_changed.emit(app_name, direction, target_status))
 
+    _PILL_STYLES = {
+        # status: (text, color, background, hover background)
+        "allowed": ("Allowed", "#15803D", "#F0FDF4", "#DCFCE7"),
+        "blocked": ("Blocked", "#B91C1C", "#FEF2F2", "#FEE2E2"),
+        "throttled": ("Throttled", "#B45309", "#FFFBEB", "#FEF3C7"),
+    }
+
     def _update_style(self):
-        if self.status == "allowed":
-            self.setText("Allowed")
-            self.setStyleSheet("""
-                QPushButton {
-                    background-color: #ECFDF5;
-                    color: #059669;
-                    font-size: 11px;
-                    font-weight: bold;
-                    border: 1px solid #A7F3D0;
-                    border-radius: 12px;
-                    padding: 2px 8px;
-                }
-                QPushButton:hover {
-                    background-color: #D1FAE5;
-                }
-            """)
-        elif self.status == "blocked":
-            self.setText("Blocked")
-            self.setStyleSheet("""
-                QPushButton {
-                    background-color: #FEF2F2;
-                    color: #DC2626;
-                    font-size: 11px;
-                    font-weight: bold;
-                    border: 1px solid #FECACA;
-                    border-radius: 12px;
-                    padding: 2px 8px;
-                }
-                QPushButton:hover {
-                    background-color: #FEE2E2;
-                }
-            """)
-        else:
-            self.setText("Throttled")
-            self.setStyleSheet("""
-                QPushButton {
-                    background-color: #FFFBEB;
-                    color: #D97706;
-                    font-size: 11px;
-                    font-weight: bold;
-                    border: 1px solid #FDE68A;
-                    border-radius: 12px;
-                    padding: 2px 8px;
-                }
-                QPushButton:hover {
-                    background-color: #FEF3C7;
-                }
-            """)
+        text, color, bg, hover = self._PILL_STYLES.get(self.status, self._PILL_STYLES["throttled"])
+        self.setText(text)
+        self.setStyleSheet(f"""
+            QPushButton {{
+                background-color: {bg};
+                color: {color};
+                font-size: 11px;
+                font-weight: 600;
+                border: none;
+                border-radius: 6px;
+                padding: 2px 10px;
+            }}
+            QPushButton:hover {{
+                background-color: {hover};
+            }}
+        """)

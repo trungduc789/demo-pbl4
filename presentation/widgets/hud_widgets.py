@@ -8,6 +8,7 @@ Các Widget HUD & Thanh Kiểm tra Điểm Lưu lượng (GlassWire HUD & Point 
 """
 
 import time
+from typing import Optional
 from PyQt6 import QtWidgets, QtCore, QtGui
 from application.traffic_analytics import format_speed
 
@@ -62,13 +63,15 @@ class GlassWireWanLanWidget(QtWidgets.QWidget):
         super().__init__(parent)
         self.wan_str = "WAN 0.0 MB"
         self.lan_str = "LAN 0.0 KB"
-        self.wan_pct = 95
+        self.wan_pct = 0
+        self.lan_pct = 0
         self.setFixedHeight(50)
 
-    def set_values(self, wan_str: str, lan_str: str, wan_pct: int = 95):
+    def set_values(self, wan_str: str, lan_str: str, wan_pct: int = 0, lan_pct: Optional[int] = None):
         self.wan_str = wan_str
         self.lan_str = lan_str
-        self.wan_pct = max(10, min(98, wan_pct))
+        self.wan_pct = max(0, min(100, int(wan_pct)))
+        self.lan_pct = max(0, min(100, int(100 - self.wan_pct if lan_pct is None else lan_pct)))
         self.update()
 
     def paintEvent(self, event):
@@ -112,8 +115,12 @@ class GlassWireWanLanWidget(QtWidgets.QWidget):
 
         if bar_w > 20:
             painter.setPen(QtCore.Qt.PenStyle.NoPen)
-            painter.setBrush(QtGui.QColor("#F59E0B"))
-            painter.drawRoundedRect(QtCore.QRectF(bar_x, 34, 12, 6), 3, 3)
+            painter.setBrush(QtGui.QColor("#E2E8F0"))
+            painter.drawRoundedRect(QtCore.QRectF(bar_x, 34, bar_w, bar_h), 3.5, 3.5)
+            lan_w = (self.lan_pct / 100.0) * bar_w
+            if lan_w > 0.5:
+                painter.setBrush(QtGui.QColor("#0EA5E9"))
+                painter.drawRoundedRect(QtCore.QRectF(bar_x, 34, max(lan_w, 4.0), bar_h), 3.5, 3.5)
 
 
 class GlassWireAppHoverPopup(QtWidgets.QFrame):

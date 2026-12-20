@@ -249,7 +249,14 @@ class NetworkServer:
                     break
 
                 elif msg.msg_type == MessageType.HEARTBEAT.value:
-                    handler.last_seen = time.time()
+                    # Phản hồi ngay để máy con phát hiện Server còn sống và đo RTT (echo lại mốc thời gian của máy con)
+                    handler.send(
+                        ProtocolMessage(
+                            msg_type=MessageType.HEARTBEAT_ACK.value,
+                            payload={"echo_ts": msg.timestamp},
+                            timestamp=time.time(),
+                        )
+                    )
 
                 elif msg.msg_type == MessageType.TELEMETRY.value:
                     handler.last_seen = time.time()

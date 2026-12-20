@@ -23,13 +23,11 @@ from models.network_protocol import (
     TelemetryPacket,
     CommandPacket,
     CommandResultPacket,
+    ConnectionReportData,
 )
+from models.network_sample import TCPConnectionInfo
 from infrastructure.network_server import NetworkServer
 from infrastructure.network_collector import NetworkCollector
-from application.process_aggregator import (
-    resolve_executable_path_cached,
-    enrich_tcp_connections,
-)
 from utils.file_logger import FileLogger, LOGS_DIR
 from utils.safe_print import safe_print as print
 
@@ -49,6 +47,9 @@ class FleetDeviceState:
     current_down_kbps: float = 0.0
     current_up_kbps: float = 0.0
     applied_policies: Dict[str, Dict] = field(default_factory=dict)
+    # Danh sách kết nối TCP do chính máy con báo cáo gần nhất (dùng cho Network Scanner / Usage của Admin)
+    connections: List[Any] = field(default_factory=list)
+    connections_ts: float = 0.0
 
     @property
     def hostname(self) -> str:
@@ -59,6 +60,10 @@ class FleetDeviceState:
         if not self.registration:
             return "Unknown"
         return f"{self.registration.os_name} {self.registration.os_version}".strip()
+
+
+# Thời gian tối đa giữ trạng thái "lạc quan" của một lệnh đang chờ phản hồi trước khi tin báo cáo của máy con
+PENDING_SYNC_GRACE_SEC = 10.0
 
 
 class FleetManagerService:
@@ -74,7 +79,7 @@ class FleetManagerService:
 
         self.server = NetworkServer(host=self.host, port=self.port)
         self.collector = NetworkCollector()
-        self.proc_info_cache: Dict[int, Tuple[str, str]] = {}
+        self._exe_by_name_cache: Dict[str, str] = {}
 
         self._devices: Dict[str, FleetDeviceState] = {}
         self._pending_commands: Dict[str, Dict[str, Any]] = {}
@@ -146,12 +151,56 @@ class FleetManagerService:
             state.current_up_kbps = up_speed
             state.download_history.append((ts, down_speed))
             state.upload_history.append((ts, up_speed))
+            if telemetry.active_policies is not None:
+                self._reconcile_policies_locked(device_uuid, state, telemetry.active_policies)
+            if telemetry.connections is not None:
+                state.connections = list(telemetry.connections)
+                state.connections_ts = ts
 
         if self.on_telemetry_updated:
             try:
                 self.on_telemetry_updated(device_uuid, telemetry)
             except Exception as e:
                 print(f"[FleetService Callback Error on_telemetry_updated] {e}")
+
+    def _reconcile_policies_locked(self, device_uuid: str, state: FleetDeviceState, reported: List[Any]):
+        """
+        Đồng bộ applied_policies của máy con theo danh sách chính sách mà chính máy con báo cáo
+        (nguồn sự thật là máy con). Gọi khi đang giữ self._lock.
+        - Ứng dụng đang có lệnh chờ phản hồi (PENDING) được giữ nguyên trạng thái lạc quan hiện tại,
+          tránh nhấp nháy giao diện trong lúc lệnh còn trên đường truyền.
+        - Nhờ vậy sau khi Server khởi động lại, hoặc khi máy con tự chặn cục bộ, Admin vẫn thấy đúng trạng thái.
+        """
+        # Chỉ tính các lệnh gửi gần đây; lệnh quá hạn (mất phản hồi) không được chặn việc đồng bộ mãi
+        now_ts = time.time()
+        recent = [
+            meta for meta in self._pending_commands.values()
+            if meta.get("device_uuid") == device_uuid and now_ts - meta.get("sent_at", now_ts) < PENDING_SYNC_GRACE_SEC
+        ]
+        pending_keys = {(meta.get("target_app") or "").lower() for meta in recent if meta.get("target_app")}
+        has_pending_bulk = any(not meta.get("target_app") for meta in recent)
+        if has_pending_bulk:
+            return  # Lệnh gỡ hàng loạt đang chờ: đợi gói telemetry kế tiếp
+
+        synced: Dict[str, Dict[str, Any]] = {}
+        for pol in reported:
+            app_key = (getattr(pol, "app", "") or "").lower()
+            if not app_key or app_key in pending_keys:
+                continue
+            is_block = str(getattr(pol, "action", "BLOCK")).upper() == "BLOCK"
+            synced[app_key] = {
+                "action": CommandAction.BLOCK_APP.value if is_block else CommandAction.THROTTLE_SET.value,
+                "app": getattr(pol, "app", app_key),
+                "limit_kbps": 0.0 if is_block else float(getattr(pol, "limit_kbps", 0.0)),
+                "direction": getattr(pol, "direction", "both"),
+                "applied_at": float(getattr(pol, "applied_at", 0.0)) or time.time(),
+                "status": "SUCCESS",
+                "source": "LOCAL" if str(getattr(pol, "source", "ADMIN")).upper() == "LOCAL" else "ADMIN",
+            }
+        for app_key in pending_keys:
+            if app_key in state.applied_policies:
+                synced[app_key] = state.applied_policies[app_key]
+        state.applied_policies = synced
 
     def _on_server_command_result(self, result: CommandResultPacket):
         """Xử lý khi nhận phản hồi kết quả thực thi lệnh can thiệp từ máy con."""
@@ -274,6 +323,7 @@ class FleetManagerService:
                     "action": action,
                     "target_app": target_app,
                     "prev_policy": prev_pol,
+                    "sent_at": time.time(),
                 }
                 if action in (CommandAction.BLOCK_APP.value, CommandAction.THROTTLE_SET.value):
                     state.applied_policies[app_key] = {
@@ -282,6 +332,7 @@ class FleetManagerService:
                         "direction": direction,
                         "applied_at": time.time(),
                         "status": "PENDING",
+                        "source": "ADMIN",
                     }
                 elif action == CommandAction.UNBLOCK_APP.value:
                     state.applied_policies.pop(app_key, None)
@@ -299,17 +350,77 @@ class FleetManagerService:
 
         return True, f"Đã gửi lệnh '{action}' thành công tới '{state.hostname}' (ID: {cmd_id})"
 
-    def get_raw_tcp_connections(self) -> List[Any]:
-        """Lấy danh sách đối tượng kết nối TCP thô từ tầng hạ tầng."""
-        return self.collector.collect_tcp_connections()
+    def _reported_connections(self, device_uuid: Optional[str]) -> List[ConnectionReportData]:
+        if not device_uuid:
+            return []
+        with self._lock:
+            state = self._devices.get(device_uuid)
+            return list(state.connections) if state else []
 
-    def resolve_executable_path(self, pid: int) -> str:
-        """Phân giải đường dẫn file .exe từ PID qua NetworkCollector."""
-        return resolve_executable_path_cached(self.collector, self.proc_info_cache, pid)
+    def get_raw_tcp_connections(self, device_uuid: Optional[str] = None) -> List[Any]:
+        """
+        Danh sách kết nối TCP của MÁY CON đang chọn (do máy con báo cáo qua TELEMETRY),
+        không phải kết nối của chính máy Admin.
+        """
+        return [
+            TCPConnectionInfo(
+                protocol=c.protocol,
+                local_ip=c.local_ip,
+                local_port=c.local_port or None,
+                remote_ip=c.remote_ip or None,
+                remote_port=c.remote_port or None,
+                state=c.state,
+                pid=c.pid,
+            )
+            for c in self._reported_connections(device_uuid)
+        ]
 
-    def get_connections(self) -> List[Dict]:
-        """Lấy danh sách các kết nối socket TCP kèm thông tin tiến trình."""
-        return enrich_tcp_connections(self.collector, self.proc_info_cache, log_to_file=False)
+    def resolve_executable_path(self, pid: int, device_uuid: Optional[str] = None) -> str:
+        """
+        Lấy đường dẫn .exe để hiển thị icon cho tiến trình PID của MÁY CON.
+        PID của máy con không có ý nghĩa trên máy Admin, nên tra tên tiến trình từ dữ liệu máy con gửi lên,
+        rồi tìm ứng dụng cùng tên trên máy Admin (chỉ để lấy icon). Không thấy -> "" (dùng icon chữ cái).
+        """
+        if not device_uuid or not pid:
+            return ""
+        name = ""
+        with self._lock:
+            state = self._devices.get(device_uuid)
+            if state:
+                telem = state.latest_telemetry
+                for p in (telem.top_processes if telem else []):
+                    if p.pid == pid:
+                        name = p.name
+                        break
+                if not name:
+                    for c in state.connections:
+                        if c.pid == pid:
+                            name = c.process_name
+                            break
+        if not name:
+            return ""
+        if name not in self._exe_by_name_cache:
+            self._exe_by_name_cache[name] = self.collector.find_local_executable_by_name(name)
+        return self._exe_by_name_cache[name]
+
+    def get_connections(self, device_uuid: Optional[str] = None) -> List[Dict]:
+        """Danh sách kết nối TCP (kèm tên tiến trình) của máy con đang chọn."""
+        result: List[Dict] = []
+        for c in self._reported_connections(device_uuid):
+            local_addr = f"{c.local_ip}:{c.local_port}" if c.local_port else c.local_ip
+            if c.remote_ip and c.remote_port:
+                remote_addr = f"{c.remote_ip}:{c.remote_port}"
+            else:
+                remote_addr = "*" if c.state == "LISTEN" else "-"
+            result.append({
+                "pid": c.pid,
+                "process_name": c.process_name or f"PID {c.pid}",
+                "protocol": c.protocol,
+                "local_addr": local_addr,
+                "remote_addr": remote_addr,
+                "state": c.state,
+            })
+        return result
 
     def get_policy_history(self, limit: int = 200) -> List[Dict]:
         """Đọc lịch sử chính sách an ninh mạng từ FileLogger."""

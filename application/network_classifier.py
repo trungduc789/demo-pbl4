@@ -1,12 +1,13 @@
 """
 Định dạng Đơn vị Lưu lượng & Phân loại Địa chỉ IP / Giao thức / Vùng mạng (Network Classifier - Application Layer):
 - Định dạng dung lượng (format_bytes), tốc độ (format_speed) và nhãn trần trục Y (format_ceiling_label).
-- Nhận diện IP LAN / Loopback (is_private_or_loopback_ip) và hệ số lọc phạm vi (get_scope_factor).
+- Nhận diện IP LAN / Loopback (is_private_or_loopback_ip) và tách lưu lượng LAN/WAN theo kết nối của từng tiến trình.
 - Phân loại giao thức theo số cổng (classify_protocol_by_port) và vùng mạng theo IP (classify_network_region).
 - Thống kê kết nối đang mở theo Host, Giao thức và Vùng mạng (aggregate_connections_usage).
 """
 
-from typing import Any, Dict, Iterable, Tuple
+import ipaddress
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 
 def format_bytes(num_bytes: float) -> str:
@@ -46,37 +47,80 @@ def format_ceiling_label(target_tier_kb: float) -> str:
     return f"{str_val} ▾"
 
 
-PRIVATE_IP_PREFIXES = (
-    "10.",
-    "192.168.",
-    "172.16.",
-    "172.17.",
-    "172.18.",
-    "172.19.",
-    "172.2",
-    "172.30.",
-    "172.31.",
-    "fe80:",
-)
+def _parse_ip(ip_str: str):
+    try:
+        return ipaddress.ip_address(str(ip_str).strip().split("%")[0])
+    except ValueError:
+        return None
 
 
 def is_private_or_loopback_ip(ip_str: str) -> bool:
-    """Kiểm tra một địa chỉ IP là mạng nội bộ LAN hoặc Loopback."""
+    """
+    Địa chỉ thuộc mạng nội bộ (LAN) hay không, theo chuẩn RFC 1918 / RFC 4193 / link-local / loopback.
+    Dùng thư viện ipaddress thay cho so khớp tiền tố chuỗi (tránh nhầm 172.200.x.x công cộng là LAN).
+    """
     if not ip_str:
         return True
-    s = str(ip_str).strip().lower()
-    if s.startswith("127.") or s == "::1":
-        return True
-    return s.startswith(PRIVATE_IP_PREFIXES)
+    ip = _parse_ip(ip_str)
+    if ip is None:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return ip.is_private or ip.is_loopback or ip.is_link_local
 
 
-def get_scope_factor(filter_scope: str) -> float:
-    """Hệ số lọc lưu lượng theo phạm vi mạng (all / wan / lan)."""
-    if filter_scope == "wan":
-        return 0.98
-    if filter_scope == "lan":
-        return 0.05
-    return 1.0
+def compute_lan_share_by_pid(connections: Iterable[Any]) -> Tuple[Dict[int, float], Dict[str, float]]:
+    """
+    Tỉ lệ lưu lượng LAN của từng tiến trình, suy ra từ các kết nối đang mở của chính tiến trình đó:
+    share = số kết nối tới địa chỉ LAN / số kết nối có địa chỉ đích.
+    Trả về (theo PID, theo tên tiến trình nếu có thuộc tính process_name).
+    Tiến trình không có kết nối nào được coi là WAN (share = 0).
+    """
+    lan_pid: Dict[int, List[int]] = {}
+    lan_name: Dict[str, List[int]] = {}
+    for conn in connections:
+        r_ip = getattr(conn, "remote_ip", None)
+        if not r_ip:
+            continue
+        is_lan = 1 if is_private_or_loopback_ip(r_ip) else 0
+        pid = int(getattr(conn, "pid", 0) or 0)
+        lan_pid.setdefault(pid, [0, 0])
+        lan_pid[pid][0] += is_lan
+        lan_pid[pid][1] += 1
+        name = getattr(conn, "process_name", "")
+        if name:
+            lan_name.setdefault(name.lower(), [0, 0])
+            lan_name[name.lower()][0] += is_lan
+            lan_name[name.lower()][1] += 1
+    by_pid = {pid: lan / tot for pid, (lan, tot) in lan_pid.items() if tot}
+    by_name = {name: lan / tot for name, (lan, tot) in lan_name.items() if tot}
+    return by_pid, by_name
+
+
+def split_sample_lan_bytes(
+    proc_speeds: Iterable[Dict[str, Any]],
+    lan_share_by_pid: Dict[int, float],
+    lan_share_by_name: Optional[Dict[str, float]] = None,
+) -> Tuple[float, float, Dict[str, float]]:
+    """
+    Tính lưu lượng LAN (KB/s) của một mẫu: cộng tốc độ của từng tiến trình nhân tỉ lệ LAN của tiến trình đó.
+    Trả về (lan_down_kb, lan_up_kb, {tên tiến trình: tỉ lệ LAN}).
+    """
+    lan_share_by_name = lan_share_by_name or {}
+    lan_down = 0.0
+    lan_up = 0.0
+    shares: Dict[str, float] = {}
+    for p in proc_speeds:
+        pid = int(p.get("pid", 0) or 0)
+        name = p.get("name", "")
+        share = lan_share_by_pid.get(pid)
+        if share is None:
+            share = lan_share_by_name.get(name.lower(), 0.0)
+        lan_down += float(p.get("down_kb", 0.0)) * share
+        lan_up += float(p.get("up_kb", 0.0)) * share
+        if name:
+            shares[name] = share
+    return lan_down, lan_up, shares
 
 
 def classify_protocol_by_port(port_num: int) -> str:
@@ -102,19 +146,21 @@ def classify_protocol_by_port(port_num: int) -> str:
 
 
 def classify_network_region(ip_str: str) -> str:
-    """Phân loại khu vực / phạm vi mạng dựa trên địa chỉ IP từ xa."""
-    s = str(ip_str).strip()
-    if s.startswith("127.") or s == "::1":
-        return "Localhost / Loopback (127.0.0.1)"
-    if s.startswith(PRIVATE_IP_PREFIXES):
-        return "Mạng Nội Bộ LAN (Private IP)"
-    if s.startswith(("142.250.", "172.217.", "216.58.", "8.8.")):
-        return "Google Cloud / DNS"
-    if s.startswith(("1.1.1.", "1.0.0.", "104.16.", "104.17.", "104.18.", "172.64.", "172.67.")):
-        return "Cloudflare CDN / Edge"
-    if s.startswith(("20.", "40.", "52.", "13.")):
-        return "Microsoft Azure / Cloud"
-    return "Internet Quốc Tế (Public WAN)"
+    """Phân loại phạm vi mạng của địa chỉ đích (chỉ dựa trên chuẩn địa chỉ IP, không đoán nhà cung cấp)."""
+    ip = _parse_ip(ip_str)
+    if ip is None:
+        return "Không xác định"
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    if ip.is_loopback:
+        return "Loopback (máy này)"
+    if ip.is_link_local:
+        return "Link-local (169.254.x / fe80::)"
+    if ip.is_private:
+        return "Mạng nội bộ LAN"
+    if ip.is_multicast:
+        return "Multicast"
+    return "Internet (WAN)"
 
 
 def aggregate_connections_usage(

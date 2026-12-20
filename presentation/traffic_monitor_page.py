@@ -25,14 +25,16 @@ from application.traffic_analytics import (
     generate_glasswire_wave,
     compute_window_traffic,
     find_nearest_sample,
-    get_scope_factor,
+    compute_lan_share_by_pid,
+    split_sample_lan_bytes,
 )
+from application.wave_chart_math import MinuteHistory, RAW_HISTORY_POINTS, RAW_HISTORY_SECONDS
 from config.settings import UPDATE_INTERVAL
 from presentation.glasswire_icons import (
     get_graph_toggle_icon,
     get_usage_toggle_icon,
-    get_filter_icon,
 )
+from presentation import ui_theme as ui
 from presentation.traffic_usage_view import GlassWireUsageView
 from presentation.traffic_sidebar_panel import TrafficSidebarPanel
 from presentation.traffic_chart_canvas import TrafficChartCanvas, SelectedAppHudBar
@@ -66,10 +68,18 @@ class TrafficMonitorPage(QtWidgets.QWidget):
 
         now = time.time()
         init_times = np.linspace(now - 650.0, now, 650)
-        self.down_points = deque([(t, 0.0) for t in init_times], maxlen=2400)
-        self.up_points = deque([(t, 0.0) for t in init_times], maxlen=2400)
+        # Lịch sử thô 1 mẫu/giây đủ cho khung "1 Hour"; khung "24 Hours" dùng lịch sử nén trung bình theo phút
+        self.down_points = deque([(t, 0.0) for t in init_times], maxlen=RAW_HISTORY_POINTS)
+        self.up_points = deque([(t, 0.0) for t in init_times], maxlen=RAW_HISTORY_POINTS)
         self.window_sample_history = deque(maxlen=86400)
-        self.point_history = deque(maxlen=2400)
+        self.point_history = deque(maxlen=RAW_HISTORY_POINTS)
+        self.minute_history = MinuteHistory()
+        # Phần lưu lượng LAN của từng mẫu (KB/s), tách theo kết nối thật của từng tiến trình
+        self.lan_down_points = deque(maxlen=RAW_HISTORY_POINTS)
+        self.lan_up_points = deque(maxlen=RAW_HISTORY_POINTS)
+        self._lan_share_by_pid: Dict[int, float] = {}
+        self._lan_share_by_name: Dict[str, float] = {}
+        self._lan_share_ts = 0.0
 
         self.latest_down = 0.0
         self.latest_up = 0.0
@@ -192,26 +202,10 @@ class TrafficMonitorPage(QtWidgets.QWidget):
         chart_top_bar = QtWidgets.QHBoxLayout()
         chart_top_bar.setSpacing(10)
 
-        self.btn_toggle_filter = QtWidgets.QPushButton(" Filter")
-        self.btn_toggle_filter.setIcon(get_filter_icon())
-        self.btn_toggle_filter.setFixedHeight(28)
+        self.btn_toggle_filter = QtWidgets.QPushButton("Bộ lọc ứng dụng")
+        self.btn_toggle_filter.setFixedHeight(ui.CONTROL_HEIGHT)
         self.btn_toggle_filter.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-        self.btn_toggle_filter.setStyleSheet("""
-            QPushButton {
-                background-color: #FFFFFF;
-                border: 1px solid #CBD5E1;
-                border-radius: 14px;
-                padding: 2px 14px;
-                font-size: 11px;
-                font-weight: 600;
-                color: #475569;
-            }
-            QPushButton:hover {
-                background-color: #F8FAFC;
-                color: #0F172A;
-                border-color: #94A3B8;
-            }
-        """)
+        self.btn_toggle_filter.setStyleSheet(ui.button_secondary())
         self.btn_toggle_filter.clicked.connect(self.open_app_panel)
         chart_top_bar.addWidget(self.btn_toggle_filter)
         chart_top_bar.addStretch()
@@ -250,7 +244,7 @@ class TrafficMonitorPage(QtWidgets.QWidget):
         chart_top_bar.addStretch()
 
         self.scale_indicator = QtWidgets.QLabel("3 MB ▾")
-        self.scale_indicator.setStyleSheet("font-size: 13px; font-weight: bold; color: #475569; min-width: 60px;")
+        self.scale_indicator.setStyleSheet(f"font-size: 12px; font-weight: 600; color: {ui.TEXT_2}; min-width: 60px;")
         chart_top_bar.addWidget(self.scale_indicator)
 
         self.live_controls_widget = QtWidgets.QWidget()
@@ -258,21 +252,14 @@ class TrafficMonitorPage(QtWidgets.QWidget):
         lc_layout.setContentsMargins(0, 0, 0, 0)
         lc_layout.setSpacing(8)
 
-        self.lbl_live_badge = QtWidgets.QLabel("● LIVE")
-        self.lbl_live_badge.setStyleSheet(
-            "color: #059669; font-weight: bold; font-size: 11px; padding: 3px 8px; "
-            "background-color: #ECFDF5; border-radius: 4px; border: 1px solid #A7F3D0;"
-        )
+        self.lbl_live_badge = QtWidgets.QLabel("LIVE")
+        self.lbl_live_badge.setStyleSheet(ui.status_chip("success"))
         lc_layout.addWidget(self.lbl_live_badge)
 
-        self.btn_pause_toggle = QtWidgets.QPushButton("⏸ Tạm Dừng")
-        self.btn_pause_toggle.setFixedHeight(28)
+        self.btn_pause_toggle = QtWidgets.QPushButton("Tạm dừng")
+        self.btn_pause_toggle.setFixedHeight(ui.CONTROL_HEIGHT)
         self.btn_pause_toggle.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-        self.btn_pause_toggle.setStyleSheet(
-            "QPushButton { background-color: #FFFFFF; color: #334155; font-size: 11px; "
-            "font-weight: 600; padding: 3px 12px; border-radius: 5px; border: 1px solid #CBD5E1; }"
-            "QPushButton:hover { background-color: #F8FAFC; color: #0F172A; }"
-        )
+        self.btn_pause_toggle.setStyleSheet(ui.button_secondary())
         self.btn_pause_toggle.clicked.connect(self.toggle_pause_resume)
         lc_layout.addWidget(self.btn_pause_toggle)
         chart_top_bar.addWidget(self.live_controls_widget)
@@ -280,8 +267,8 @@ class TrafficMonitorPage(QtWidgets.QWidget):
         self.combo_time_window = QtWidgets.QComboBox()
         self.combo_time_window.addItems(["30 Seconds", "1 Minute", "5 Minutes", "10 Minutes", "1 Hour", "24 Hours"])
         self.combo_time_window.setCurrentIndex(2)
-        self.combo_time_window.setFixedHeight(28)
-        self.combo_time_window.setStyleSheet("font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 6px;")
+        self.combo_time_window.setFixedHeight(ui.CONTROL_HEIGHT)
+        self.combo_time_window.setStyleSheet(ui.combo_box(min_width=100))
         self.combo_time_window.currentIndexChanged.connect(self.on_time_window_changed)
         chart_top_bar.addWidget(self.combo_time_window)
         return chart_top_bar
@@ -305,7 +292,7 @@ class TrafficMonitorPage(QtWidgets.QWidget):
         btn_box = QtWidgets.QHBoxLayout()
         btn_box.setSpacing(6)
 
-        self.btn_card_resume = QtWidgets.QPushButton("▶ Tiếp Tục Biểu Đồ")
+        self.btn_card_resume = QtWidgets.QPushButton("Tiếp tục biểu đồ")
         self.btn_card_resume.setFixedHeight(28)
         self.btn_card_resume.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         self.btn_card_resume.setStyleSheet(
@@ -316,7 +303,7 @@ class TrafficMonitorPage(QtWidgets.QWidget):
         self.btn_card_resume.clicked.connect(self.resume_live)
         btn_box.addWidget(self.btn_card_resume)
 
-        self.btn_card_close = QtWidgets.QPushButton("✕ Bỏ Ghim")
+        self.btn_card_close = QtWidgets.QPushButton("Bỏ ghim")
         self.btn_card_close.setFixedHeight(28)
         self.btn_card_close.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         self.btn_card_close.setStyleSheet(
@@ -435,6 +422,7 @@ class TrafficMonitorPage(QtWidgets.QWidget):
             fallback_down=self.total_accumulated_down,
             fallback_up=self.total_accumulated_up,
             fallback_apps=self.app_accumulated_bytes,
+            scope=self.filter_scope,
         )
 
     def update_app_sidebar(self, proc_speeds: list):
@@ -457,26 +445,58 @@ class TrafficMonitorPage(QtWidgets.QWidget):
         self.selected_app_name = app_name
         self.update_selected_app_hud()
 
+    def _lan_kb_at(self, t: float) -> float:
+        """Tốc độ LAN (down + up) của mẫu gần nhất với thời điểm t."""
+        total = 0.0
+        for pts in (self.lan_down_points, self.lan_up_points):
+            if pts:
+                total += min(pts, key=lambda p: abs(p[0] - t))[1]
+        return total
+
+    def _scope_value(self, total: float, lan: float) -> float:
+        lan = min(max(0.0, lan), total)
+        if self.filter_scope == "lan":
+            return lan
+        if self.filter_scope == "wan":
+            return total - lan
+        return total
+
     def update_selected_app_hud(self):
         win_down, win_up, win_app_bytes = self.compute_window_traffic()
-        scope_factor = get_scope_factor(self.filter_scope)
+        # Tổng WAN / LAN thật của khung thời gian (luôn tính cả hai để hiển thị thanh WAN/LAN)
+        anchor = self._offline_anchor_ts if (self._is_monitored_device_offline and self._offline_anchor_ts) else time.time()
+        lan_d, lan_u, lan_apps = compute_window_traffic(
+            self.window_sample_history, self.window_duration, anchor, scope="lan"
+        )
+        wan_d, wan_u, wan_apps = compute_window_traffic(
+            self.window_sample_history, self.window_duration, anchor, scope="wan"
+        )
 
         if self.selected_app_name == "All apps":
-            d_speed = self.latest_down
-            u_speed = self.latest_up
-            d_total = win_down * scope_factor
-            u_total = win_up * scope_factor
+            last_lan_d = self.lan_down_points[-1][1] if self.lan_down_points else 0.0
+            last_lan_u = self.lan_up_points[-1][1] if self.lan_up_points else 0.0
+            d_speed = self._scope_value(self.latest_down, last_lan_d)
+            u_speed = self._scope_value(self.latest_up, last_lan_u)
+            d_total = win_down
+            u_total = win_up
+            wan_bytes = wan_d + wan_u
+            lan_bytes = lan_d + lan_u
         else:
             d_speed = 0.0
             u_speed = 0.0
             for item in self.latest_proc_speeds:
                 if item.get("name", "").lower() == self.selected_app_name.lower():
-                    d_speed = item.get("down_kb", 0.0)
-                    u_speed = item.get("up_kb", 0.0)
+                    share = self._lan_share_by_pid.get(int(item.get("pid", 0) or 0), 0.0)
+                    d_speed = self._scope_value(item.get("down_kb", 0.0), item.get("down_kb", 0.0) * share)
+                    u_speed = self._scope_value(item.get("up_kb", 0.0), item.get("up_kb", 0.0) * share)
                     break
             accum = win_app_bytes.get(self.selected_app_name, {"down": 0.0, "up": 0.0})
-            d_total = accum["down"] * scope_factor
-            u_total = accum["up"] * scope_factor
+            d_total = accum["down"]
+            u_total = accum["up"]
+            app_lan = lan_apps.get(self.selected_app_name, {"down": 0.0, "up": 0.0})
+            app_wan = wan_apps.get(self.selected_app_name, {"down": 0.0, "up": 0.0})
+            lan_bytes = app_lan["down"] + app_lan["up"]
+            wan_bytes = app_wan["down"] + app_wan["up"]
 
         total_bytes = d_total + u_total
         total_str = format_bytes(total_bytes)
@@ -498,16 +518,16 @@ class TrafficMonitorPage(QtWidgets.QWidget):
             self.hud_up_total.setText(format_bytes(u_total))
             self.hud_up_speed.setText(f"{format_speed(u_speed)}  ↑")
 
-        if self.filter_scope == "wan":
-            wan_bytes = total_bytes * 0.98
-            self.wan_lan_widget.set_values(f"WAN  {format_bytes(wan_bytes)}", "LAN  --", 100)
-        elif self.filter_scope == "lan":
-            lan_bytes = total_bytes * 0.05
-            self.wan_lan_widget.set_values("WAN  --", f"LAN  {format_bytes(lan_bytes)}", 15)
-        else:
-            wan_bytes = total_bytes * 0.98
-            lan_bytes = total_bytes * 0.02
-            self.wan_lan_widget.set_values(f"WAN  {format_bytes(wan_bytes)}", f"LAN  {format_bytes(lan_bytes)}", 94)
+        self._set_wan_lan_bar(wan_bytes, lan_bytes)
+
+    def _set_wan_lan_bar(self, wan_bytes: float, lan_bytes: float):
+        """Thanh WAN/LAN: số liệu tách theo kết nối thật của từng tiến trình (không dùng tỉ lệ cố định)."""
+        both = wan_bytes + lan_bytes
+        wan_pct = int(round(100.0 * wan_bytes / both)) if both > 0 else 0
+        lan_pct = (100 - wan_pct) if both > 0 else 0
+        wan_txt = "WAN  --" if self.filter_scope == "lan" else f"WAN  {format_bytes(wan_bytes)}"
+        lan_txt = "LAN  --" if self.filter_scope == "wan" else f"LAN  {format_bytes(lan_bytes)}"
+        self.wan_lan_widget.set_values(wan_txt, lan_txt, wan_pct, lan_pct)
 
     # =========================================================================
     # SAMPLE INGESTION & RENDER LOOP
@@ -526,6 +546,50 @@ class TrafficMonitorPage(QtWidgets.QWidget):
         self.update_app_sidebar(self.latest_proc_speeds)
         self.update_selected_app_hud()
         self.update_usage_view_now()
+
+    def _refresh_lan_shares(self):
+        """Cập nhật tỉ lệ LAN của từng tiến trình từ danh sách kết nối thật (3 giây/lần)."""
+        now = time.time()
+        if now - self._lan_share_ts < 3.0 or self._is_monitored_device_offline:
+            return
+        self._lan_share_ts = now
+        try:
+            conns = self._fetch_raw_conns_cb() if self._fetch_raw_conns_cb else []
+        except Exception:
+            conns = []
+        self._lan_share_by_pid, self._lan_share_by_name = compute_lan_share_by_pid(conns)
+
+    def _split_lan_traffic(self, down_kb: float, up_kb: float, proc_speeds: list):
+        """
+        Tách phần LAN trong tổng lưu lượng của mẫu: lưu lượng từng tiến trình × tỉ lệ kết nối LAN của tiến trình đó,
+        quy về tổng của card mạng. Không có số liệu theo tiến trình (thiếu ETW) -> coi toàn bộ là WAN.
+        """
+        self._refresh_lan_shares()
+        lan_p_down, lan_p_up, shares = split_sample_lan_bytes(
+            proc_speeds, self._lan_share_by_pid, self._lan_share_by_name
+        )
+        sum_p_down = sum(float(p.get("down_kb", 0.0)) for p in proc_speeds)
+        sum_p_up = sum(float(p.get("up_kb", 0.0)) for p in proc_speeds)
+        lan_down = down_kb * (lan_p_down / sum_p_down) if sum_p_down > 0 else 0.0
+        lan_up = up_kb * (lan_p_up / sum_p_up) if sum_p_up > 0 else 0.0
+        return min(lan_down, down_kb), min(lan_up, up_kb), shares
+
+    def _scoped_series(self, x: np.ndarray, y: np.ndarray, lan_points, is_down: bool) -> np.ndarray:
+        """Áp bộ lọc WAN/LAN lên chuỗi tốc độ dựa trên phần LAN đã đo cho từng mẫu."""
+        if self.filter_scope == "all" or len(x) == 0:
+            return y
+        if lan_points is None:
+            lan_y = np.zeros_like(y)
+        else:
+            pts = list(lan_points)
+            if pts:
+                lx = np.array([p[0] for p in pts], dtype=np.float64)
+                ly = np.array([p[1] for p in pts], dtype=np.float64)
+                lan_y = np.interp(x, lx, ly, left=0.0, right=0.0)
+            else:
+                lan_y = np.zeros_like(y)
+        lan_y = np.minimum(lan_y, y)
+        return lan_y if self.filter_scope == "lan" else y - lan_y
 
     def on_new_sample(self, timestamp, down_kb, up_kb, proc_speeds, total_p_down, total_p_up):
         try:
@@ -549,8 +613,13 @@ class TrafficMonitorPage(QtWidgets.QWidget):
                 if pname not in self.app_metadata:
                     self.app_metadata[pname] = {"pid": item.get("pid", 0), "exe": item.get("exe", "")}
 
+            lan_down_kb, lan_up_kb, lan_shares = self._split_lan_traffic(down_kb, up_kb, proc_speeds)
+
             self.down_points.append((timestamp, down_kb))
             self.up_points.append((timestamp, up_kb))
+            self.lan_down_points.append((timestamp, lan_down_kb))
+            self.lan_up_points.append((timestamp, lan_up_kb))
+            self.minute_history.add(timestamp, down_kb, up_kb, lan_down_kb, lan_up_kb)
 
             dt = UPDATE_INTERVAL
             active_procs = {}
@@ -561,12 +630,14 @@ class TrafficMonitorPage(QtWidgets.QWidget):
                 d_kb = p_item.get("down_kb", 0.0)
                 u_kb = p_item.get("up_kb", 0.0)
                 if d_kb > 0 or u_kb > 0:
-                    active_procs[pname] = (d_kb * 1024.0 * dt, u_kb * 1024.0 * dt)
+                    active_procs[pname] = (d_kb * 1024.0 * dt, u_kb * 1024.0 * dt, lan_shares.get(pname, 0.0))
 
             self.window_sample_history.append({
                 "t": timestamp,
                 "down_b": down_kb * 1024.0 * dt,
                 "up_b": up_kb * 1024.0 * dt,
+                "lan_down_b": lan_down_kb * 1024.0 * dt,
+                "lan_up_b": lan_up_kb * 1024.0 * dt,
                 "procs": active_procs,
             })
 
@@ -612,16 +683,26 @@ class TrafficMonitorPage(QtWidgets.QWidget):
             else:
                 render_now = now - self.render_delay
 
-            cutoff = render_now - 3600.0
+            cutoff = render_now - RAW_HISTORY_SECONDS
             while self.down_points and self.down_points[0][0] < cutoff:
                 self.down_points.popleft()
             while self.up_points and self.up_points[0][0] < cutoff:
                 self.up_points.popleft()
 
-            d_raw_x = np.array([p[0] for p in self.down_points], dtype=np.float64)
-            d_raw_y = np.array([p[1] for p in self.down_points], dtype=np.float64)
-            u_raw_x = np.array([p[0] for p in self.up_points], dtype=np.float64)
-            u_raw_y = np.array([p[1] for p in self.up_points], dtype=np.float64)
+            if self.window_duration > RAW_HISTORY_SECONDS:
+                d_raw_x, d_raw_y, u_raw_y, lan_d, lan_u = self.minute_history.arrays()
+                u_raw_x = d_raw_x
+                if self.filter_scope == "lan":
+                    d_raw_y, u_raw_y = np.minimum(lan_d, d_raw_y), np.minimum(lan_u, u_raw_y)
+                elif self.filter_scope == "wan":
+                    d_raw_y, u_raw_y = d_raw_y - np.minimum(lan_d, d_raw_y), u_raw_y - np.minimum(lan_u, u_raw_y)
+            else:
+                d_raw_x = np.array([p[0] for p in self.down_points], dtype=np.float64)
+                d_raw_y = np.array([p[1] for p in self.down_points], dtype=np.float64)
+                u_raw_x = np.array([p[0] for p in self.up_points], dtype=np.float64)
+                u_raw_y = np.array([p[1] for p in self.up_points], dtype=np.float64)
+                d_raw_y = self._scoped_series(d_raw_x, d_raw_y, self.lan_down_points, True)
+                u_raw_y = self._scoped_series(u_raw_x, u_raw_y, self.lan_up_points, False)
 
             cfg = TIME_SCALE_CONFIGS.get(self.window_duration, TIME_SCALE_CONFIGS[300.0])
             x_dense = np.linspace(render_now - self.window_duration, render_now, cfg["n_dense"])
@@ -674,6 +755,9 @@ class TrafficMonitorPage(QtWidgets.QWidget):
     # POINT INSPECTION, SCRUBBER, ZOOM & PAN
     # =========================================================================
     def find_nearest_sample(self, target_t: float) -> Optional[dict]:
+        oldest_raw = self.point_history[0]["timestamp"] if self.point_history else None
+        if self.window_duration > RAW_HISTORY_SECONDS and (oldest_raw is None or target_t < oldest_raw - 30.0):
+            return self.minute_history.nearest(target_t)
         return find_nearest_sample(self.point_history, self.down_points, self.up_points, target_t)
 
     def _on_plot_mouse_moved(self, pos):
@@ -699,7 +783,7 @@ class TrafficMonitorPage(QtWidgets.QWidget):
 
         time_str = time.strftime("%H:%M:%S", time.localtime(nt))
         self.lbl_hover_text.setText(
-            f"🕒 <b>{time_str}</b><br>"
+            f"<b>{time_str}</b><br>"
             f"<span style='color:#F59E0B;'>↓ {format_speed(nd)}</span>&nbsp;&nbsp;"
             f"<span style='color:#F43F5E;'>↑ {format_speed(nu)}</span>"
         )
@@ -758,9 +842,10 @@ class TrafficMonitorPage(QtWidgets.QWidget):
                 cfg = TIME_SCALE_CONFIGS.get(self.window_duration, TIME_SCALE_CONFIGS[300.0])
                 x_dense = np.linspace(win_start, win_end, max(200, cfg["n_dense"]))
 
-                scope_factor = get_scope_factor(self.filter_scope)
-                smooth_down_disp = generate_glasswire_wave(d_raw_x, d_raw_y, x_dense, win_duration) * scope_factor
-                smooth_up_disp = generate_glasswire_wave(u_raw_x, u_raw_y, x_dense, win_duration) * scope_factor
+                d_raw_y = self._scoped_series(d_raw_x, d_raw_y, self.lan_down_points, True)
+                u_raw_y = self._scoped_series(u_raw_x, u_raw_y, self.lan_up_points, False)
+                smooth_down_disp = generate_glasswire_wave(d_raw_x, d_raw_y, x_dense, win_duration)
+                smooth_up_disp = generate_glasswire_wave(u_raw_x, u_raw_y, x_dense, win_duration)
 
                 if self.filter_direction == "incoming":
                     self.curve_down.setData(x_dense, smooth_down_disp)
@@ -795,17 +880,10 @@ class TrafficMonitorPage(QtWidgets.QWidget):
         u_val = nearest.get("up_kb", 0.0)
         self.pinned_time = t_val
 
-        self.lbl_live_badge.setText("⏸ PAUSED")
-        self.lbl_live_badge.setStyleSheet(
-            "color: #DC2626; font-weight: bold; font-size: 11px; padding: 2px 7px; "
-            "background-color: #FEF2F2; border-radius: 4px; border: 1px solid #FECACA;"
-        )
-        self.btn_pause_toggle.setText("▶ Tiếp Tục (Live)")
-        self.btn_pause_toggle.setStyleSheet(
-            "QPushButton { background-color: #10B981; color: #FFFFFF; font-size: 11px; "
-            "font-weight: bold; padding: 2px 10px; border-radius: 5px; border: none; }"
-            "QPushButton:hover { background-color: #059669; }"
-        )
+        self.lbl_live_badge.setText("PAUSED")
+        self.lbl_live_badge.setStyleSheet(ui.status_chip("warning"))
+        self.btn_pause_toggle.setText("Tiếp tục")
+        self.btn_pause_toggle.setStyleSheet(ui.button_primary())
 
         self.pinned_vline.setPos(t_val)
         self.pinned_vline.show()
@@ -823,20 +901,18 @@ class TrafficMonitorPage(QtWidgets.QWidget):
             half = self.window_duration / 2.0
             self.timeline_scrubber.set_slider_range(target_t - half, target_t + half)
 
-        self._update_hud_for_point(d_val, u_val)
+        self._update_hud_for_point(d_val, u_val, t_val)
 
-    def _update_hud_for_point(self, down_kb: float, up_kb: float):
+    def _update_hud_for_point(self, down_kb: float, up_kb: float, t_val: Optional[float] = None):
         total_kb = down_kb + up_kb
         total_bytes = total_kb * 1024.0
         self.hud_down_speed.setText(f"{format_speed(down_kb)}  ↓")
         self.hud_up_speed.setText(f"{format_speed(up_kb)}  ↑")
         pct = int(min(100, max(15, (total_kb / 10240.0) * 100.0))) if total_kb > 0 else 15
         self.arc_gauge.set_value(format_bytes(total_bytes), pct)
-        self.wan_lan_widget.set_values(
-            f"WAN  {format_bytes(total_bytes * 0.96)}",
-            f"LAN  {format_bytes(total_bytes * 0.04)}",
-            96,
-        )
+        # Phần LAN tại đúng thời điểm đang xem (lấy từ chuỗi LAN đã đo), phần còn lại là WAN
+        lan_kb = min(self._lan_kb_at(t_val if t_val is not None else time.time()), total_kb)
+        self._set_wan_lan_bar((total_kb - lan_kb) * 1024.0, lan_kb * 1024.0)
 
     def resume_live(self):
         self.is_paused = False
@@ -848,24 +924,14 @@ class TrafficMonitorPage(QtWidgets.QWidget):
         self.timeline_scrubber.reset_to_live()
 
         if self._is_monitored_device_offline:
-            self.lbl_live_badge.setText("🔴 OFFLINE")
-            self.lbl_live_badge.setStyleSheet(
-                "color: #DC2626; font-weight: bold; font-size: 11px; padding: 3px 8px; "
-                "background-color: #FEF2F2; border-radius: 4px; border: 1px solid #FECACA;"
-            )
+            self.lbl_live_badge.setText("OFFLINE")
+            self.lbl_live_badge.setStyleSheet(ui.status_chip("danger"))
         else:
-            self.lbl_live_badge.setText("● LIVE")
-            self.lbl_live_badge.setStyleSheet(
-                "color: #059669; font-weight: bold; font-size: 11px; padding: 2px 7px; "
-                "background-color: #ECFDF5; border-radius: 4px; border: 1px solid #A7F3D0;"
-            )
+            self.lbl_live_badge.setText("LIVE")
+            self.lbl_live_badge.setStyleSheet(ui.status_chip("success"))
 
-        self.btn_pause_toggle.setText("⏸ Tạm Dừng")
-        self.btn_pause_toggle.setStyleSheet(
-            "QPushButton { background-color: #F8FAFC; color: #475569; font-size: 11px; "
-            "font-weight: 600; padding: 2px 10px; border-radius: 5px; border: 1px solid #CBD5E1; }"
-            "QPushButton:hover { background-color: #F1F5F9; color: #0F172A; }"
-        )
+        self.btn_pause_toggle.setText("Tạm dừng")
+        self.btn_pause_toggle.setStyleSheet(ui.button_secondary())
 
         self.update_selected_app_hud()
         now = time.time()

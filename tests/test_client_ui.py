@@ -57,6 +57,33 @@ class DummyAgentService:
         self.on_policy_applied_locally = None
         self.on_connected = None
         self.on_disconnected = None
+        self.latest_down_kbps = 120.5
+        self.latest_up_kbps = 45.2
+        self.latest_cpu_pct = 12.0
+        self.latest_ram_pct = 45.0
+
+    def is_windows_autostart(self) -> bool:
+        return False
+
+    def set_windows_autostart(self, enable: bool) -> bool:
+        return True
+
+    def get_audit_logs(self):
+        return [
+            {'time': '15:30:00', 'action': 'BLOCK', 'target': 'torrent.exe', 'detail': 'PID: 1234', 'status': 'Thành công'}
+        ]
+
+    def get_active_nic_info(self):
+        return {'name': 'Wi-Fi', 'speed': '516 Mbps', 'type': 'Wi-Fi (Wireless 802.11)'}
+
+    def check_server_latency(self):
+        return 12.5
+
+    def check_internet_latency(self):
+        return 28.0
+
+    def run_full_diagnostics(self):
+        return ['Kiểm tra kết nối TCP: OK', 'Ping Internet DNS: 28ms']
 
     def update_server_target(self, host: str, port: int):
         self.server_host = host
