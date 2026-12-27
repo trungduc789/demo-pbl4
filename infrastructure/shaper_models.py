@@ -16,6 +16,20 @@ import psutil
 
 PORT_TTL_SECONDS = 5.0
 MAX_PER_APP_QUEUE_SIZE = 4096
+# Hàng đợi chỉ được giữ tối đa lượng dữ liệu tương ứng ~0,5 giây ở tốc độ giới hạn.
+# Nếu hàng đợi quá dài (ví dụ 4096 gói ở mức 100 KB/s = ~60 giây chờ), TCP hết thời gian
+# chờ và gửi lại liên tục, làm tốc độ thực tế tụt về 0. Hàng đợi ngắn khiến gói thừa bị bỏ
+# sớm, TCP nhận ra mất gói và tự giảm tốc độ gửi về đúng mức giới hạn.
+MAX_QUEUE_DELAY_SEC = 0.5
+MIN_QUEUE_PACKETS = 16
+TYPICAL_PACKET_BYTES = 1500
+
+
+def queue_capacity_for(limit_kbps: float) -> int:
+    """Số gói tối đa trong hàng đợi của một ứng dụng, tính theo mức giới hạn."""
+    rate = max(1024.0, float(limit_kbps) * 1024.0)
+    packets = int(rate * MAX_QUEUE_DELAY_SEC / TYPICAL_PACKET_BYTES)
+    return max(MIN_QUEUE_PACKETS, min(MAX_PER_APP_QUEUE_SIZE, packets))
 
 ALIAS_MAP: Dict[str, str] = {
     "google chrome": "chrome",
@@ -53,6 +67,9 @@ class AppThrottlePolicy:
     current_speed_kbps: float = 0.0
     current_down_kbps: float = 0.0
     current_up_kbps: float = 0.0
+
+    def __post_init__(self):
+        self.queue = queue.Queue(maxsize=queue_capacity_for(self.limit_kbps))
 
     def update_speed_stats(self, packet_size: int, is_inbound: bool):
         now = time.time()
