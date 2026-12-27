@@ -16,12 +16,12 @@ import psutil
 
 PORT_TTL_SECONDS = 5.0
 MAX_PER_APP_QUEUE_SIZE = 4096
-# Hàng đợi chỉ được giữ tối đa lượng dữ liệu tương ứng ~0,5 giây ở tốc độ giới hạn.
+# Hàng đợi chỉ được giữ tối đa lượng dữ liệu tương ứng ~2 giây ở tốc độ giới hạn.
 # Nếu hàng đợi quá dài (ví dụ 4096 gói ở mức 100 KB/s = ~60 giây chờ), TCP hết thời gian
 # chờ và gửi lại liên tục, làm tốc độ thực tế tụt về 0. Hàng đợi ngắn khiến gói thừa bị bỏ
 # sớm, TCP nhận ra mất gói và tự giảm tốc độ gửi về đúng mức giới hạn.
-MAX_QUEUE_DELAY_SEC = 0.5
-MIN_QUEUE_PACKETS = 16
+MAX_QUEUE_DELAY_SEC = 2.0
+MIN_QUEUE_PACKETS = 64
 TYPICAL_PACKET_BYTES = 1500
 
 
