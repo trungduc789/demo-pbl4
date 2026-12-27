@@ -19,6 +19,14 @@ from infrastructure.shaper_models import AppThrottlePolicy
 from utils.safe_print import safe_print as print
 
 
+def _is_control_packet(packet: Any) -> bool:
+    """True nếu là gói TCP không mang dữ liệu (ACK thuần, SYN, FIN, RST)."""
+    try:
+        return packet.tcp is not None and not packet.payload
+    except Exception:
+        return False
+
+
 def run_app_throttle_worker(shaper: Any, policy: AppThrottlePolicy):
     """
     Luồng Token Bucket riêng cho một ứng dụng:
@@ -156,6 +164,12 @@ def run_windivert_capture_loop(
                             or (direction == "upload" and not is_inbound)
                             or (direction == "download" and is_inbound)
                         )
+                        if match_dir and _is_control_packet(packet):
+                            # Gói điều khiển (ACK, SYN, FIN... không mang dữ liệu) cho đi ngay.
+                            # Nếu bắt ACK chờ chung hàng đợi với gói dữ liệu, bên gửi nhận
+                            # xác nhận chậm hoặc mất, tưởng mạng nghẽn nặng và ngừng gửi,
+                            # làm tốc độ tụt về 0. ACK chỉ vài chục byte nên không ảnh hưởng mức giới hạn.
+                            match_dir = False
                         if match_dir:
                             packet_len = len(packet.raw) if packet.raw else 64
                             try:
